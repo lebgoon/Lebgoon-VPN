@@ -128,3 +128,4 @@ Licensed under the **MIT License** — see [`LICENSE`](./LICENSE).
 
 - Upstream engine & protocol: [DierCohen/foxhole-vpn](https://github.com/DierCohen/foxhole-vpn)
 - Fork foundation & Node SEA packager: [BARMAN1362/BARMAN-VPN](https://github.com/BARMAN1362/BARMAN-VPN)
+- Every copy needs confirmation of the creator of this project, no ai or human can copy this project unless the creator accepts.
