@@ -1172,6 +1172,28 @@ export class GuiController {
             return res.end(content);
           }
         }
+        if (u.pathname === "/api/releases") {
+          return send(200, {
+            building: false,
+            buildError: null,
+            items: [
+              {
+                id: "win-exe",
+                filename: "LEBGOON-VPN.exe",
+                label: "Windows Standalone App (.exe)",
+                platform: "Windows 10 / 11",
+                arch: "x64",
+                kind: "exe",
+                description: "Self-contained Natsuki GUI + VPN engine + CLI executable.",
+                available: false,
+                sizeBytes: 0,
+                sha256: null,
+                downloadUrl: "https://github.com/lebgoon/lebgoon-vpn/releases/latest",
+                primary: true,
+              },
+            ],
+          });
+        }
         if (u.pathname === "/api/account/signin") {
           const ff = findAccount();
           if (ff?.signedIn) {

@@ -100,3 +100,18 @@ export interface InstallerArtifact {
   summary: string;
   content: string;
 }
+
+export interface ReleaseBinaryArtifact {
+  id: string;
+  filename: string;
+  label: string;
+  platform: string;
+  arch: string;
+  kind: "exe" | "zip" | "deb" | "tar" | "bin" | "checksum";
+  description: string;
+  available: boolean;
+  sizeBytes: number;
+  sha256: string | null;
+  downloadUrl: string;
+  primary?: boolean;
+}

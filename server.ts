@@ -1,5 +1,6 @@
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
@@ -15,6 +16,7 @@ import { GuiController } from "./src/cli/gui.mjs";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = __dirname;
 const distDir = join(rootDir, "dist");
+const releaseDir = join(rootDir, "dist-exe");
 
 function readTextFile(relPath: string): string | null {
   const full = join(rootDir, relPath);
@@ -37,6 +39,97 @@ function readPackageMeta(): { name: string; version: string; description: string
   }
   return { name: "lebgoon-vpn", version: "2.2.0", description: DEFAULT_BRAND.tagline };
 }
+
+interface ReleaseCatalogEntry {
+  id: string;
+  filename: string;
+  label: string;
+  platform: string;
+  arch: string;
+  kind: "exe" | "zip" | "deb" | "tar" | "bin" | "checksum";
+  description: string;
+  mime: string;
+  primary?: boolean;
+}
+
+const RELEASE_CATALOG: ReleaseCatalogEntry[] = [
+  {
+    id: "win-exe",
+    filename: "LEBGOON-VPN.exe",
+    label: "Windows Standalone App (.exe)",
+    platform: "Windows 10 / 11",
+    arch: "x64",
+    kind: "exe",
+    description: "Self-contained Natsuki GUI + VPN engine + CLI executable. Double-click to run with zero Node.js installation.",
+    mime: "application/vnd.microsoft.portable-executable",
+    primary: true,
+  },
+  {
+    id: "win-zip",
+    filename: "LEBGOON-VPN-Windows-x64-Portable.zip",
+    label: "Windows Portable Bundle (.zip)",
+    platform: "Windows 10 / 11",
+    arch: "x64",
+    kind: "zip",
+    description: "Portable archive with LEBGOON-VPN.exe, lebgoon.cmd, lebgoon-vpn.cmd, and Natsuki icon.",
+    mime: "application/zip",
+  },
+  {
+    id: "linux-deb",
+    filename: "LEBGOON-VPN-Linux-x64.deb",
+    label: "Debian / Ubuntu Package (.deb)",
+    platform: "Debian / Ubuntu",
+    arch: "amd64",
+    kind: "deb",
+    description: "Installs lebgoon & lebgoon-vpn system-wide with desktop launcher and application icon.",
+    mime: "application/vnd.debian.binary-package",
+  },
+  {
+    id: "linux-tar",
+    filename: "LEBGOON-VPN-Linux-x64.tar.gz",
+    label: "Linux Universal Archive (.tar.gz)",
+    platform: "Linux",
+    arch: "x64",
+    kind: "tar",
+    description: "Portable tarball for Fedora, Arch, Alpine, and Ubuntu with install-local.sh helper.",
+    mime: "application/gzip",
+  },
+  {
+    id: "linux-bin",
+    filename: "lebgoon-vpn-linux-x64",
+    label: "Linux Standalone Binary",
+    platform: "Linux",
+    arch: "x64",
+    kind: "bin",
+    description: "Single ELF executable with embedded Natsuki GUI and CLI.",
+    mime: "application/octet-stream",
+  },
+  {
+    id: "checksums",
+    filename: "SHA256SUMS.txt",
+    label: "SHA-256 Checksums",
+    platform: "All Platforms",
+    arch: "Verify",
+    kind: "checksum",
+    description: "Cryptographic SHA-256 digests for verifying release binary integrity.",
+    mime: "text/plain; charset=utf-8",
+  },
+];
+
+function readChecksumsMap(): Record<string, string> {
+  const map: Record<string, string> = {};
+  const sumPath = join(releaseDir, "SHA256SUMS.txt");
+  if (!existsSync(sumPath)) return map;
+  const raw = readFileSync(sumPath, "utf8");
+  for (const line of raw.split(/\r?\n/)) {
+    const m = /^([0-9a-f]{64})\s+\*?(.+)$/i.exec(line.trim());
+    if (m) map[m[2].trim()] = m[1].toLowerCase();
+  }
+  return map;
+}
+
+let releaseBuildInFlight = false;
+let releaseBuildError: string | null = null;
 
 const INSTALLER_FILES: Record<string, { path: string; label: string; platform: string; mime: string; summary: string }> = {
   "install.sh": {
@@ -343,6 +436,88 @@ async function startServer() {
     }
     res.setHeader("Content-Disposition", `attachment; filename="${id}"`);
     res.type(meta.mime).send(content);
+  });
+
+  app.get("/api/releases", (_req: Request, res: Response) => {
+    const sums = readChecksumsMap();
+    const items = RELEASE_CATALOG.map((entry) => {
+      const fullPath = join(releaseDir, entry.filename);
+      let available = false;
+      let sizeBytes = 0;
+      if (existsSync(fullPath)) {
+        try {
+          const st = statSync(fullPath);
+          if (st.isFile()) {
+            available = true;
+            sizeBytes = st.size;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return {
+        id: entry.id,
+        filename: entry.filename,
+        label: entry.label,
+        platform: entry.platform,
+        arch: entry.arch,
+        kind: entry.kind,
+        description: entry.description,
+        available,
+        sizeBytes,
+        sha256: sums[entry.filename] ?? null,
+        downloadUrl: `/api/releases/${encodeURIComponent(entry.filename)}/download`,
+        primary: entry.primary ?? false,
+      };
+    });
+    res.json({
+      building: releaseBuildInFlight,
+      buildError: releaseBuildError,
+      items,
+    });
+  });
+
+  app.get("/api/releases/:filename/download", (req: Request, res: Response) => {
+    const filename = String(req.params.filename ?? "");
+    const entry = RELEASE_CATALOG.find((item) => item.filename === filename);
+    if (!entry) {
+      res.status(404).json({ error: "Unknown release artifact" });
+      return;
+    }
+    const fullPath = join(releaseDir, entry.filename);
+    if (!existsSync(fullPath)) {
+      res.status(404).json({ error: `${entry.filename} has not been built yet` });
+      return;
+    }
+    res.type(entry.mime);
+    res.download(fullPath, entry.filename);
+  });
+
+  app.post("/api/releases/build", (_req: Request, res: Response) => {
+    if (releaseBuildInFlight) {
+      res.json({ building: true, buildError: null });
+      return;
+    }
+    releaseBuildInFlight = true;
+    releaseBuildError = null;
+    const child = spawn(
+      process.execPath,
+      [join(rootDir, "scripts", "build-win-exe.mjs"), "--target=win-x64", "--installer", "--skip-web"],
+      { cwd: rootDir, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let stderrTail = "";
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderrTail = `${stderrTail}${chunk.toString("utf8")}`.slice(-800);
+    });
+    child.on("close", (code) => {
+      releaseBuildInFlight = false;
+      releaseBuildError = code === 0 ? null : stderrTail.trim() || `Build exited with code ${code}`;
+    });
+    child.on("error", (err) => {
+      releaseBuildInFlight = false;
+      releaseBuildError = err.message;
+    });
+    res.json({ building: true, buildError: null });
   });
 
   if (process.env.NODE_ENV !== "production") {

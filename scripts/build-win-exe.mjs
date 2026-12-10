@@ -119,6 +119,12 @@ function patchPeSubsystemGui(filePath) {
   // Subsystem sits at +68 bytes inside both PE32 and PE32+ Optional Headers; 2 = IMAGE_SUBSYSTEM_WINDOWS_GUI
   buf.writeUInt16LE(2, optOffset + 68);
   buf.writeUInt32LE(0, optOffset + 64);
+  // Clear invalidated Authenticode certificate directory entry (equivalent to signtool remove /s)
+  const secDirOff = optOffset + (magic === 0x020b ? 144 : 128);
+  if (secDirOff + 8 <= buf.length) {
+    buf.writeUInt32LE(0, secDirOff);
+    buf.writeUInt32LE(0, secDirOff + 4);
+  }
   writeFileSync(filePath, buf);
 }
 
@@ -236,16 +242,19 @@ function packageWindows(target, binPath) {
       ],
       { stdio: "inherit" },
     );
+  }
 
-    if (arch === "x64") {
-      const zipStage = join(BUILD_DIR, "win-portable");
-      mkdirSync(zipStage, { recursive: true });
-      copyFileSync(binPath, join(zipStage, "LEBGOON-VPN.exe"));
-      copyFileSync(join(OUT_DIR, "lebgoon.cmd"), join(zipStage, "lebgoon.cmd"));
-      copyFileSync(join(OUT_DIR, "lebgoon-vpn.cmd"), join(zipStage, "lebgoon-vpn.cmd"));
-      copyFileSync(icoPath, join(zipStage, "lebgoon.ico"));
-      const zipOut = join(OUT_DIR, "LEBGOON-VPN-Windows-x64-Portable.zip");
-      rmSync(zipOut, { force: true });
+  if (BUILD_INSTALLER && arch === "x64") {
+    const zipStage = join(BUILD_DIR, "win-portable");
+    rmSync(zipStage, { recursive: true, force: true });
+    mkdirSync(zipStage, { recursive: true });
+    copyFileSync(binPath, join(zipStage, "LEBGOON-VPN.exe"));
+    copyFileSync(join(OUT_DIR, "lebgoon.cmd"), join(zipStage, "lebgoon.cmd"));
+    copyFileSync(join(OUT_DIR, "lebgoon-vpn.cmd"), join(zipStage, "lebgoon-vpn.cmd"));
+    copyFileSync(icoPath, join(zipStage, "lebgoon.ico"));
+    const zipOut = join(OUT_DIR, "LEBGOON-VPN-Windows-x64-Portable.zip");
+    rmSync(zipOut, { force: true });
+    if (process.platform === "win32") {
       execFileSync(
         "powershell.exe",
         [
@@ -256,8 +265,19 @@ function packageWindows(target, binPath) {
         ],
         { stdio: "inherit" },
       );
-      console.log(`Created ${zipOut}`);
+    } else if (hasCommand("zip")) {
+      execFileSync("zip", ["-r", "-q", zipOut, "."], { cwd: zipStage, stdio: "inherit" });
+    } else if (hasCommand("python3")) {
+      execFileSync(
+        "python3",
+        [
+          "-c",
+          `import os, zipfile; z=zipfile.ZipFile(${JSON.stringify(zipOut)}, 'w', zipfile.ZIP_DEFLATED)\nfor f in os.listdir(${JSON.stringify(zipStage)}): z.write(os.path.join(${JSON.stringify(zipStage)}, f), f)\nz.close()`,
+        ],
+        { stdio: "inherit" },
+      );
     }
+    if (existsSync(zipOut)) console.log(`Created ${zipOut}`);
   }
 }
 
