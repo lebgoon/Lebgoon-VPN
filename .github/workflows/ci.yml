@@ -1,0 +1,37 @@
+name: CI Verification
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: npm install
+      - name: Type-check codebase
+        run: npm run lint
+      - name: Build Natsuki frontend
+        run: npm run build
+      - name: Verify CLI & crypto tooling
+        run: |
+          node src/vpn/bin.mjs --version
+          node src/vpn/cli.ts --version
+          node src/vpn/cli.ts hot
+      - name: Build & verify Linux x64 SEA release package
+        run: |
+          node scripts/build-win-exe.mjs --target=linux-x64 --installer --skip-web
+          ./dist-exe/lebgoon-vpn-linux-x64 --version

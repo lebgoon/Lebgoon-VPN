@@ -1,0 +1,122 @@
+// macOS global mode's DNS relay (it runs as root), and the routes that take split tunneling's direct
+// sites around the tunnel. macOS refuses a connection out the uplink while our utun's routes cover
+// its destination, so the relay routes a direct site's addresses out the uplink as it looks them up,
+// before the app connects. An address a VPN site also uses stays in the tunnel: a shared CDN
+// address must not carry VPN traffic around it.
+import { execFile } from "node:child_process";
+import net from "node:net";
+import { startDnsForwarder } from "./dns.mjs";
+import { useSplit, viaOf, currentSplit, appOf } from "./split.mjs";
+import { OWN_HOSTS } from "./proxy.mjs";
+import { useBlocker, onStopped, BLOCKED_MARK } from "./blocker.mjs";
+// Private, loopback, link-local and CGNAT addresses: the LAN's routes already take them
+const LOCAL = /^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/;
+/** Host routes out the uplink for direct sites' addresses; `run` runs a `route` command, true if it worked. */
+export function directRoutes(via, run) {
+    const names = new Map(); // every site an address was looked up for
+    const routed = new Set(); // addresses taken around the tunnel
+    // An app listed for the VPN must reach the tun whatever the site: then nothing's routed around it by name, and the
+    // proxy takes direct connections out by address instead (proxy.ts open)
+    const direct = (name) => !OWN_HOSTS.has(name) && viaOf(name) === "direct" && !currentSplit().rules.some((r) => appOf(r.match) !== null && r.via === "vpn");
+    const allDirect = (ip) => [...names.get(ip)].every(direct);
+    const unroute = async (ip) => void (routed.delete(ip) && (await run(["route", "-n", "delete", "-host", ip])));
+    return {
+        async answer(name, ips) {
+            for (const ip of ips) {
+                if (!net.isIPv4(ip) || LOCAL.test(ip))
+                    continue;
+                if (!names.has(ip) && names.size >= 50_000)
+                    for (const old of names.keys())
+                        if (!routed.has(old))
+                            names.delete(old); // a long session's
+                names.set(ip, (names.get(ip) ?? new Set()).add(name));
+                if (!allDirect(ip))
+                    await unroute(ip);
+                else if (!routed.has(ip) && (await run(["route", "-n", "add", "-host", ip, ...via])))
+                    routed.add(ip);
+            }
+        },
+        async recheck() {
+            for (const ip of [...routed])
+                if (!allDirect(ip))
+                    await unroute(ip);
+        },
+        async move(next) {
+            via = next;
+            for (const ip of routed)
+                await run(["route", "-n", "change", "-host", ip, ...via]);
+        },
+        async clear() {
+            await Promise.all([...routed].map(unroute));
+        },
+    };
+}
+/**
+ * The relay process: the DoH forwarder, plus direct routes as above. foxhole sends it new rules
+ * ("rules <json>"), a moved uplink ("via <json>") and Shield's settings and lists' folder ("blocker <json>", blocker.ts)
+ * on stdin; when stdin ends it removes its routes and exits. Also on stdin, what undoes the session ("guard <json>",
+ * global-darwin.ts macGuardPlan): unless foxhole said "stop" first (it stopped global mode itself), stdin's end means
+ * foxhole's gone (killed, crashed), and a SIGTERM may be the Mac shutting down: the guard's commands run then, or every
+ * lookup would go on to this relay that's going (macOS keeps the DNS setting, a restart too), and the traffic into a
+ * tunnel with no proxy behind it. On stderr, the sites Shield stops (blocker.ts BLOCKED_MARK), for the app's Recently
+ * blocked.
+ */
+export async function relayMain(o) {
+    let split = o.split;
+    useSplit(() => split);
+    // prefix: without root, the commands go through the network helper (helper.ts)
+    const run = (argv) => new Promise((r) => {
+        const [cmd, ...args] = [...(o.prefix ?? []), ...argv];
+        execFile(cmd, args, { timeout: 5000 }, (err) => r(!err));
+    });
+    const routes = directRoutes(o.via, run);
+    let guard = [];
+    let stopped = false;
+    let quitting = false;
+    const quit = () => {
+        if (quitting)
+            return;
+        quitting = true;
+        void (async () => {
+            if (!stopped)
+                for (const argv of guard)
+                    await run(argv);
+            await routes.clear();
+        })().finally(() => process.exit(0));
+    };
+    let rest = "";
+    process.stdin.on("data", (d) => {
+        const lines = (rest + d.toString()).split("\n");
+        rest = lines.pop() ?? "";
+        for (const line of lines) {
+            if (line === "stop") {
+                stopped = true;
+                continue;
+            }
+            const [cmd, json] = [line.slice(0, line.indexOf(" ")), line.slice(line.indexOf(" ") + 1)];
+            if (cmd === "rules") {
+                split = JSON.parse(json);
+                // then let lookups happen again, so newly direct sites get their routes
+                void routes.recheck().then(() => run(["killall", "-HUP", "mDNSResponder"]));
+            }
+            else if (cmd === "via")
+                void routes.move(JSON.parse(json));
+            else if (cmd === "blocker") {
+                const b = JSON.parse(json);
+                useBlocker(() => b, b.dir); // its lists read again from the user's folder: some may be new
+                void run(["killall", "-HUP", "mDNSResponder"]); // answers cached before go
+            }
+            else if (cmd === "guard")
+                guard = JSON.parse(json);
+        }
+    });
+    process.stdin.on("end", quit);
+    // a site Shield stopped, to the app's Recently blocked: its stderr is the app's log pipe (log.ts logStream, tapLog).
+    // With foxhole gone, that pipe's closed: a lookup stopped before the guard has run mustn't crash the relay (EPIPE)
+    process.stderr.on("error", () => { });
+    onStopped((site) => process.stderr.write(`${BLOCKED_MARK}${site}\n`));
+    // SIGHUP: the terminal `foxhole global` ran in, closed (foxhole cleans up then too, the guard's a second go at it)
+    for (const sig of ["SIGTERM", "SIGHUP"])
+        process.on(sig, quit);
+    await startDnsForwarder({ ...o.dns, onAnswer: (name, ips) => routes.answer(name, ips) });
+}

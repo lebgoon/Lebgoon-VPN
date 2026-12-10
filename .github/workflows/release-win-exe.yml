@@ -1,0 +1,123 @@
+name: Build & Publish Cross-Platform Releases
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (optional, defaults to v<package.json version>)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: npm install
+      - name: Ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -and -not (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y
+          }
+      - name: Build Windows x64, ARM64 & Portable installers
+        run: node scripts/build-win-exe.mjs --targets=win-x64,win-arm64 --installer
+      - name: Upload Windows installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installers
+          path: |
+            dist-exe/LEBGOON-VPN-Setup.exe
+            dist-exe/LEBGOON-VPN-Windows-ARM64-Setup.exe
+            dist-exe/LEBGOON-VPN-Windows-x64-Portable.zip
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: npm install
+      - name: Build macOS Apple Silicon & Intel DMG installers
+        run: node scripts/build-win-exe.mjs --targets=darwin-arm64,darwin-x64 --installer
+      - name: Upload macOS installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-installers
+          path: |
+            dist-exe/LEBGOON-VPN-macOS-AppleSilicon.dmg
+            dist-exe/LEBGOON-VPN-macOS-Intel.dmg
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: npm install
+      - name: Build Linux x64 & ARM64 .deb and .tar.gz packages
+        run: node scripts/build-win-exe.mjs --targets=linux-x64,linux-arm64 --installer
+      - name: Verify Linux x64 standalone binary
+        run: ./dist-exe/lebgoon-vpn-linux-x64 --version
+      - name: Upload Linux packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-installers
+          path: |
+            dist-exe/LEBGOON-VPN-Linux-x64.deb
+            dist-exe/LEBGOON-VPN-Linux-arm64.deb
+            dist-exe/LEBGOON-VPN-Linux-x64.tar.gz
+            dist-exe/LEBGOON-VPN-Linux-arm64.tar.gz
+
+  release:
+    needs: [build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Download all platform installers
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate combined SHA256SUMS.txt
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+      - name: Resolve release tag and title
+        id: meta
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="v$(node -p "require('./package.json').version")"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: LEBGOON VPN ${{ steps.meta.outputs.tag }}
+          files: release-assets/*
+          generate_release_notes: true

@@ -1,0 +1,1568 @@
+import net from "node:net";
+import tls from "node:tls";
+import { createHash, timingSafeEqual } from "node:crypto";
+import dns from "node:dns";
+import { lookup } from "node:dns/promises";
+import { red, verbose } from "./ui.mjs";
+import { log, logCounted } from "./log.mjs";
+import { route, splitOn, appsOn, probeOn, pushOn, countryOf, currentSplit } from "./split.mjs";
+import { shieldBlocks, blockerOn } from "./blocker.mjs";
+import { asIs, serveYoutube, takesOver, youtubeHere, TAKEN_OVER } from "./youtube.mjs";
+import { track, save as saveTraffic } from "./traffic.mjs";
+import { filterAddress, learnBlocked, listsVia, refreshLists } from "./smart.mjs";
+import { appFor } from "./apps.mjs";
+import { answers } from "./restore.mjs";
+import { nameOf, DOH_HOST } from "./dns.mjs";
+import { IP_HOST, TRACE_HOST } from "./netinfo.mjs";
+import { relayServe, workerServe, workerOpen, fakeName, realIp, setDirectTo, setDirectDial, setAroundTun } from "./relaymode.mjs";
+import { udpAssociate, closeUdp } from "./udp.mjs";
+import { passRefused, useTunnel, tunnelInUse } from "./guardian.mjs";
+import { dialBridge } from "./bridge.mjs";
+import { dialled } from "./serverlist.mjs";
+// Throttled stderr: a browser opens many connections, so don't repeat the same
+// failure more than once every few seconds.
+let lastWarn = "";
+let lastWarnAt = 0;
+let sink = (msg) => console.error(red(`proxy: ${msg}`));
+/** Sends proxy warnings elsewhere; the TUI shows them in its status row, since writing to the terminal would scroll its screen. */
+export function onProxyWarning(fn) {
+    sink = fn;
+}
+function warn(msg) {
+    logCounted(`proxy: ${msg}`); // always: the TUI's Logs popup shows these (the same one again within the minute, counted)
+    if (!verbose)
+        return; // e.g. "Destination IP Prohibited" for a blocked port: noise in normal use
+    const now = Date.now();
+    if (msg === lastWarn && now - lastWarnAt < 5000)
+        return;
+    lastWarn = msg;
+    lastWarnAt = now;
+    sink(msg);
+}
+const UPSTREAM_ATTEMPTS = 3;
+const UPSTREAM_TIMEOUT_MS = 15_000;
+/** The upstream answered CONNECT with a non-200 status. */
+class UpstreamStatusError extends Error {
+    status;
+    prohibited;
+    pass;
+    constructor(status, statusLine, 
+    // Fastly's Proxy-Status says the VPN refuses this port (SSH, mail): asking again won't change it
+    prohibited = false, 
+    // the pass, not the connection, refused (passRefused): asked again on a new one, it goes
+    pass = false) {
+        super(prohibited ? `${statusLine} (the VPN refuses this port)` : statusLine);
+        this.status = status;
+        this.prohibited = prohibited;
+        this.pass = pass;
+    }
+}
+/** Readable reason, including the per-address causes inside an AggregateError. */
+function describe(err) {
+    if (err instanceof AggregateError) {
+        const causes = err.errors.map((e) => e.code ?? e.message);
+        return causes.join("/") || "connection failed";
+    }
+    const e = err;
+    return e?.message || e?.code || String(err);
+}
+// Local proxy on one port that speaks both SOCKS5 and HTTP, told apart by the
+// first byte (SOCKS5 always opens with 0x05; HTTP opens with a method name).
+// TCP is tunnelled by HTTP CONNECT, each client connection to the chosen Fastly server over TLS with the current
+// proxy pass; SOCKS5's UDP ASSOCIATE by connect-udp (udp.ts).
+const SOCKS_VERSION = 0x05;
+const CMD_CONNECT = 0x01;
+const CMD_UDP = 0x03;
+const ATYP_IPV4 = 0x01;
+const ATYP_DOMAIN = 0x03;
+const ATYP_IPV6 = 0x04;
+/** The next chunk a client sends. */
+function nextChunk(socket) {
+    return new Promise((resolve, reject) => {
+        socket.once("data", resolve);
+        socket.once("error", reject);
+    });
+}
+function readRequest(socket) {
+    return new Promise((resolve, reject) => {
+        socket.once("data", (buf) => {
+            if (buf[0] !== SOCKS_VERSION || (buf[1] !== CMD_CONNECT && buf[1] !== CMD_UDP)) {
+                // 0x07 = command not supported.
+                socket.write(Buffer.from([SOCKS_VERSION, 0x07, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0]));
+                return reject(new Error("Only CONNECT and UDP ASSOCIATE are supported"));
+            }
+            const atyp = buf[3];
+            let host;
+            let offset;
+            if (atyp === ATYP_IPV4) {
+                host = `${buf[4]}.${buf[5]}.${buf[6]}.${buf[7]}`;
+                offset = 8;
+            }
+            else if (atyp === ATYP_DOMAIN) {
+                const len = buf[4];
+                host = buf.toString("utf8", 5, 5 + len);
+                offset = 5 + len;
+            }
+            else if (atyp === ATYP_IPV6) {
+                const parts = [];
+                for (let i = 0; i < 16; i += 2)
+                    parts.push(buf.readUInt16BE(4 + i).toString(16));
+                host = parts.join(":");
+                offset = 20;
+            }
+            else {
+                socket.write(Buffer.from([SOCKS_VERSION, 0x08, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0]));
+                return reject(new Error("Unknown address type"));
+            }
+            const port = buf.readUInt16BE(offset);
+            resolve({ host, port, ...(buf[1] === CMD_UDP && { udp: true }) });
+        });
+        socket.once("error", reject);
+    });
+}
+function replySuccess(socket) {
+    // BND.ADDR/PORT are ignored by clients for CONNECT; send zeros.
+    socket.write(Buffer.from([SOCKS_VERSION, 0x00, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0]));
+}
+function replyFailure(socket) {
+    socket.write(Buffer.from([SOCKS_VERSION, 0x01, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0]));
+}
+/**
+ * The CONNECT's sign-in for `server`: a hub proxy's own login (HTTP Basic; none, where its list gives none), else
+ * Mozilla's pass. Pure.
+ */
+function signIn(server, passToken) {
+    const h = server.hub;
+    if (!h)
+        return `Proxy-Authorization: Bearer ${passToken}\r\n`;
+    return h.username || h.password ? `Proxy-Authorization: Basic ${Buffer.from(`${h.username}:${h.password}`).toString("base64")}\r\n` : "";
+}
+// Each new connection to a VPN server takes one of the network's routes to it, which one set by its port numbers, and
+// keeps it. From Iran to São Paulo's (2026-11-17) half took a 270-390 ms route and half a 635-690 ms one, where a
+// download crawled at 4-17 KB/s and timed out while the others ran at 0.9-2.5 MB/s. So ROUTES are dialled at once and
+// the first to connect, on the quickest route, is kept: with half the routes slow, 1 in 16 is slow, not 1 in 2.
+const ROUTES = 4;
+// A route whose TLS hello isn't answered within this, though its connection was taken: the next route connected tries
+// its own too, and the first handshake done wins. A filter can take a connection itself and let nothing through (Iran's
+// did for one of vpn.mozilla.org's addresses, 2026-11-17: guardian.ts dialFirst), and the first route to connect would
+// otherwise be the one tried till the connection's time ran out. A hello is one round trip: 0.7 s at Iran's slowest.
+const HELLO_MS = 2000;
+/** `host`'s addresses, as dialFirst looks them up (dns.ts's fallbacks with them), within `ms`; an address, as it is. */
+function addressesOf(host, family, ms) {
+    if (net.isIP(host))
+        return Promise.resolve([host]);
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("timed out")), ms);
+        dns.lookup(host, { all: true, family }, (err, found) => {
+            clearTimeout(timer);
+            if (err)
+                reject(err);
+            else
+                resolve([...new Set(found.map((a) => a.address))]);
+        });
+    });
+}
+/**
+ * A TLS connection to the VPN server, made the same way for each of the proxy's connections (connectTls) and for a
+ * look at whether it answers here (knockServer), so the two can't disagree: each of its addresses (its pinned one in
+ * global mode; a door's own, serverlist.ts), ROUTES connections to each, all dialled at once; the handshake on the first to connect, the quickest
+ * route, and if that one's hello isn't answered within HELLO_MS, on the next connected too, and so on; the first done
+ * wins, the rest are closed. Within `ms`, its lookup too. `local`: the sockets' own options (a look's way around global
+ * mode's tun). SNI and the certificate by its name. `timed`: the server's hello timed too (a look's), from the
+ * handshake's start to TLS's first secret, which comes with it: the round trip, not the certificate's download.
+ * A server reached through a bridge (bridge.ts): one connection, to the bridge, which opens the server's and says
+ * so (its "connect"); the handshake is the server's own through it, as above. One, not ROUTES: each is a request of the
+ * Worker's day, and the routes that differ are this network's to the server, which this one doesn't take.
+ * `signal`: stops it (a look stopped: servercheck.ts again), every connection closed, and it fails.
+ */
+async function dialServer(server, ms, local = {}, timed = false, signal) {
+    const start = Date.now();
+    const { via } = server;
+    const addresses = via ? [""] : await addressesOf(server.ip ?? server.at ?? server.hostname, local.family ?? 0, ms);
+    signal?.throwIfAborted();
+    return new Promise((resolve, reject) => {
+        const routes = [];
+        const ready = []; // connected, their handshake not begun
+        let shaking = 0; // handshakes under way
+        let hurry = false; // the one under way has had HELLO_MS: the next connected begins its own at once
+        let settled = false;
+        let stall;
+        const end = (win, err) => {
+            if (settled)
+                return;
+            settled = true;
+            clearTimeout(timer);
+            clearTimeout(stall);
+            signal?.removeEventListener("abort", stop);
+            for (const r of routes)
+                if (r !== win)
+                    (r.up ?? r.raw).destroy();
+            if (!win?.up)
+                return reject(err ?? new Error("connection failed"));
+            win.up.removeListener("error", win.fail); // the caller's own, from here on
+            resolve({ up: win.up, tcp: win.tcp, hello: win.hello });
+        };
+        const timer = setTimeout(() => end(null, new Error("timed out")), Math.max(0, ms - (Date.now() - start)));
+        const stop = () => end(null, new Error("stopped"));
+        signal?.addEventListener("abort", stop, { once: true });
+        // a route that failed, its connection or its handshake: the next one's turn; all of them, and it fails as the first said
+        let first;
+        const gone = (r, err) => {
+            if (r.dead || settled)
+                return;
+            r.dead = true;
+            first ??= err;
+            if (r.up)
+                shaking--;
+            if (routes.every((x) => x.dead))
+                end(null, first);
+            else
+                next();
+        };
+        const next = () => {
+            if (settled || !ready.length || (shaking > 0 && !hurry))
+                return;
+            const r = ready.shift();
+            hurry = false;
+            shaking++;
+            const sent = Date.now();
+            const up = tls.connect({ socket: r.raw, servername: server.hostname, ALPNProtocols: ["http/1.1"] });
+            r.up = up;
+            // its first keys (TLS 1.3's, from the server's hello): the server's own round trip, whatever else is on the line
+            if (timed)
+                up.once("keylog", () => (r.hello ??= Date.now() - sent));
+            up.once("secureConnect", () => end(r));
+            up.on("error", (r.fail = (err) => gone(r, err)));
+            clearTimeout(stall);
+            stall = setTimeout(() => ((hurry = true), next()), HELLO_MS);
+        };
+        for (const host of addresses)
+            for (let i = 0; i < (via ? 1 : ROUTES); i++) {
+                const t0 = Date.now();
+                const r = { raw: via ? dialBridge(via, server.at ?? server.hostname, server.port, { ip: server.ip, local }) : net.connect({ host, port: server.port, ...local }) };
+                routes.push(r);
+                r.raw.once("connect", () => {
+                    r.tcp = Date.now() - t0;
+                    ready.push(r);
+                    next();
+                });
+                r.raw.on("error", (err) => !r.up && gone(r, err)); // once its handshake's begun, that says it
+            }
+    });
+}
+/** A new TLS connection to the VPN server (dialServer): its pinned IP in global mode, else looked up. */
+async function connectTls(server) {
+    return (await dialServer(server, UPSTREAM_TIMEOUT_MS)).up;
+}
+/**
+ * Issues HTTP CONNECT for `target` on the TLS connection `up` to `server`, which is the tunnel once it's up: with the
+ * proxy pass, or a hub proxy's own login (signIn).
+ */
+function connectThrough(up, server, passToken, target) {
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        const fail = (err) => {
+            if (settled)
+                return;
+            settled = true;
+            clearTimeout(timer);
+            up.destroy();
+            reject(err);
+        };
+        const timer = setTimeout(() => fail(new Error("timed out")), UPSTREAM_TIMEOUT_MS);
+        let header = Buffer.alloc(0);
+        const onData = (chunk) => {
+            header = Buffer.concat([header, chunk]);
+            const end = header.indexOf("\r\n\r\n");
+            if (end === -1) {
+                if (header.length > 64 * 1024)
+                    fail(new Error("oversized CONNECT response"));
+                return;
+            }
+            up.removeListener("data", onData);
+            const head = header.toString("latin1", 0, end);
+            const statusLine = head.split("\r\n", 1)[0].trim();
+            const code = Number(statusLine.split(" ")[1]);
+            if (code !== 200) {
+                const pass = server.hub ? null : /^x-fastly-proxy-auth-failed:[ \t]*(.*)$/im.exec(head);
+                if (pass)
+                    passRefused(passToken, pass[1].trim());
+                fail(new UpstreamStatusError(code, statusLine, /^proxy-status:.*destination_ip_prohibited/im.test(head), !!pass));
+                return;
+            }
+            settled = true;
+            clearTimeout(timer);
+            // Hand over any bytes that arrived after the header.
+            const leftover = header.subarray(end + 4);
+            resolve(up);
+            if (leftover.length)
+                up.emit("data", leftover);
+        };
+        up.on("data", onData);
+        up.once("error", fail);
+        up.once("close", () => fail(new Error("upstream closed the connection")));
+        const hostHeader = target.host.includes(":") ? `[${target.host}]` : target.host;
+        up.write(`CONNECT ${hostHeader}:${target.port} HTTP/1.1\r\nHost: ${hostHeader}:${target.port}\r\n${signIn(server, passToken)}\r\n`);
+    });
+}
+// ── Ready connections. A tunnel's CONNECT needs a TCP and a TLS handshake with the VPN server first: three round trips
+// in all, ~800 ms from Iran (measured 2026-11). A few connections are made ahead of time, so a tunnel costs only its
+// CONNECT's round trip (~230 ms). Fastly keeps an idle one open for minutes (150 s seen); each is closed after
+// WARM_IDLE_MS unused, and only opening tunnels makes more, so an idle proxy keeps none. HTTP/2 would reuse one
+// connection as well, but Fastly's 64 KB flow-control window holds an upload there to ~1 Mbit/s.
+const WARM = 4;
+const WARM_IDLE_MS = 100_000;
+// A ready connection the network dropped without a word (a switch of Wi-Fi) never answers: after this, a new one races it
+const WARM_GRACE_MS = 2000;
+const warm = new Set();
+let warmFor = ""; // the server they're to: one at a time, the one in use
+let warming = 0;
+const serverKey = (s) => `${s.hostname} ${s.ip ?? s.at ?? ""} ${s.port} ${s.via ?? ""}`;
+/** Makes ready connections to `server` up to WARM, closing those to another. */
+function topUp(server) {
+    const key = serverKey(server);
+    if (key !== warmFor)
+        closeWarm(key);
+    for (let n = warm.size + warming; n < WARM; n++) {
+        warming++;
+        connectTls(server)
+            .then((up) => {
+            if (key !== warmFor)
+                return void up.destroy();
+            warm.add(up);
+            up.on("error", () => { }); // a reset while it waits: its "close" takes it off the list
+            up.once("close", () => warm.delete(up));
+            up.setTimeout(WARM_IDLE_MS, () => up.destroy());
+        }, () => { }) // unreachable: the tunnel that needs one says so
+            .finally(() => warming--);
+    }
+}
+/** Closes the ready connections; `next`: the server the next ones are to, if any. */
+function closeWarm(next = "") {
+    for (const up of warm)
+        up.destroy();
+    warm.clear();
+    warmFor = next;
+}
+/** A ready connection to `server`, if one's waiting; either way, another one is made. */
+function takeWarm(server) {
+    let up = null;
+    if (serverKey(server) === warmFor) {
+        for (const s of warm) {
+            warm.delete(s);
+            if (!s.destroyed) {
+                up = s;
+                break;
+            }
+        }
+    }
+    topUp(server);
+    up?.setTimeout(0);
+    return up;
+}
+/** Opens a tunnel to `target` through the upstream: on a ready connection, if one's waiting, else on a new one. */
+function openUpstream(server, passToken, target) {
+    const fresh = () => connectTls(server).then((up) => connectThrough(up, server, passToken, target));
+    const ready = takeWarm(server);
+    if (!ready)
+        return fresh();
+    return new Promise((resolve, reject) => {
+        let done = false;
+        let racing = false;
+        const win = (up) => {
+            if (done)
+                return void up.destroy(); // the race's loser
+            done = true;
+            clearTimeout(timer);
+            resolve(up);
+        };
+        const lose = (err) => {
+            if (done)
+                return;
+            done = true;
+            clearTimeout(timer);
+            reject(err);
+        };
+        const race = () => {
+            if (racing)
+                return;
+            racing = true;
+            clearTimeout(timer);
+            fresh().then(win, lose);
+        };
+        const timer = setTimeout(race, WARM_GRACE_MS);
+        // The server's own answer stands; a ready connection that turns out dead gives way to a new one at once.
+        connectThrough(ready, server, passToken, target).then(win, (err) => (err instanceof UpstreamStatusError ? lose(err) : race()));
+    });
+}
+/** Opens the upstream, retrying transient failures (not proxy rejections); `open`: how each try opens it. */
+async function openUpstreamWithRetry(server, passToken, target, open = openUpstream) {
+    let lastErr;
+    for (let attempt = 1; attempt <= UPSTREAM_ATTEMPTS; attempt++) {
+        try {
+            return await open(server, passToken, target);
+        }
+        catch (err) {
+            lastErr = err;
+            // A 4xx (bad pass, refused target) or a refused port won't change on retry.
+            if (err instanceof UpstreamStatusError && (err.status < 500 || err.prohibited))
+                break;
+            if (attempt < UPSTREAM_ATTEMPTS)
+                await new Promise((r) => setTimeout(r, 250 * attempt));
+        }
+    }
+    throw lastErr;
+}
+// The VPN refuses port 22, but GitHub serves the same SSH, with the same host key
+// (so ssh doesn't notice the switch), on ssh.github.com:443.
+const GITHUB_SSH = { host: "ssh.github.com", port: 443 };
+/** True for SSH to github.com. tun2socks (global mode) gives only the IP, so match it against github.com's addresses: the lookup ssh itself just made. */
+async function isGithubSsh(target) {
+    if (target.port !== 22)
+        return false;
+    if (!net.isIP(target.host))
+        return target.host.toLowerCase() === "github.com";
+    try {
+        return (await lookup("github.com", { all: true })).some((a) => a.address === target.host);
+    }
+    catch {
+        return false; // can't tell: dial it as asked
+    }
+}
+// The VPN takes few ports (80, 443, 8080, 8443 and 3478, as looked at 2026-11-27), not 5228 to 5230: where a phone's
+// notifications come from (Google's push messaging, Firebase Cloud Messaging, on mtalk.google.com; Chrome's too).
+// Google serves it on the same servers' port 443 as well, but its apps come to that late or not at all: with every app
+// through the VPN (whole-system mode), Android went on knocking at 5228, refused each time, and no notification came
+// till Foxhole was off, then all at once. So those ports are dialed as 443 of the server asked for, by name (as a
+// phone's tunnel gives it) or address (tun2socks): nothing else of theirs gets through the VPN either way.
+//
+// It isn't left in peace there: the VPN's servers close a tunnel that's carried nothing for 270 s, whatever the site
+// (TCP keep-alives to the server don't count; seen the same day), and that connection says nothing for ten minutes at
+// a time. Android logs in again some seconds after each close, so notifications come, a few of them that much late:
+// while the phone's awake. Asleep (Doze), it puts that off for minutes, and they come late or in a heap. Split
+// tunneling's "Notifications around the VPN" (pushAround, below), or a rule that sends mtalk.google.com direct, keeps
+// that connection on its own port, around the VPN, where nothing closes it.
+const PUSH_PORTS = new Set([5228, 5229, 5230]);
+// ── IPv6 through a hub proxy. Free proxies may reach no IPv6 address, and those in hub.json on 2026-12-09 didn't: a
+// CONNECT to one (Telegram's, Cloudflare's or Google's DNS) got no answer at all, where IPv4 opened in a second. Apps are
+// given IPv6 all the same (so none goes around the VPN), and Telegram tries its servers' now and then: each try hung
+// for UPSTREAM_TIMEOUT_MS, its upload waiting. So the proxy in use is asked, at the first IPv6 an app wants, whether it
+// reaches Cloudflare's DNS over IPv6 (a TLS handshake through it, its certificate checked: not only the CONNECT's 200).
+// Till it says yes, an app's IPv6 is refused at once; its answer stands for V6_KEEP_MS, then it's asked again (one
+// connection: through the bridge, one of the Worker's requests).
+const V6_PROBE = { host: "2606:4700:4700::1111", port: 443, name: "one.one.one.one" };
+const V6_KEEP_MS = 30 * 60_000;
+const V6_TLS_MS = 10_000;
+/** Each hub proxy's answer, by its name and port: whether it carries IPv6, till when that stands, and whether it's being asked. */
+const hubV6 = new Map();
+/**
+ * Whether hub proxy `server` carries IPv6, as it was last found; not known yet, or its answer old, it's asked in the
+ * background (once at a time), and meanwhile its last answer stands (none: no).
+ */
+function hubCarriesV6(server) {
+    const key = `${server.hostname}:${server.port}`;
+    const known = hubV6.get(key) ?? { ok: false, until: 0, asking: false };
+    hubV6.set(key, known);
+    if (!known.asking && Date.now() >= known.until) {
+        known.asking = true;
+        void askV6(server).then((ok) => {
+            if (ok !== known.ok || !known.until)
+                log(`hub: the proxy in use (${server.hub?.place ?? key}) ${ok ? "reaches IPv6: apps' IPv6 goes through it" : "doesn't reach IPv6: apps' IPv6 is refused at once, and they take IPv4"}`);
+            Object.assign(known, { ok, until: Date.now() + V6_KEEP_MS, asking: false });
+        });
+    }
+    return known.ok;
+}
+/** Whether Cloudflare's DNS opens over IPv6 through hub proxy `server`, its TLS handshake done and its certificate good. Never throws. */
+async function askV6(server) {
+    let up;
+    try {
+        up = await openUpstream(server, "", { host: V6_PROBE.host, port: V6_PROBE.port });
+        const inner = tls.connect({ socket: up, servername: V6_PROBE.name });
+        return await new Promise((resolve) => {
+            const done = (ok) => (clearTimeout(timer), inner.destroy(), resolve(ok));
+            const timer = setTimeout(() => done(false), V6_TLS_MS);
+            inner.once("secureConnect", () => done(true));
+            inner.once("error", () => done(false));
+        });
+    }
+    catch {
+        return false;
+    }
+    finally {
+        up?.destroy();
+    }
+}
+/** Opens the VPN tunnel to `target`, or null (with a warning) if it can't. A hub proxy's (hub.ts) needs no pass: its own login. */
+async function dial(conn, target) {
+    const server = conn.server;
+    if (!server)
+        return null;
+    // IPv6 through a hub proxy only once it's found to carry it (hubCarriesV6): till then the app is told at once
+    // there's no way, and takes IPv4
+    if (server.hub && net.isIP(target.host) === 6 && !hubCarriesV6(server)) {
+        warn(`IPv6 [${target.host}]:${target.port} refused at once: the hub's proxy in use isn't known to reach IPv6, so the app takes IPv4`);
+        return null;
+    }
+    // Global mode with its bypass route gone (network change): our own upstream dial came
+    // back through the tun. Dialing again would loop, a new connection each turn.
+    if (target.host === server.ip)
+        return null;
+    if (await isGithubSsh(target))
+        target = GITHUB_SSH;
+    else if (PUSH_PORTS.has(target.port))
+        target = { host: target.host, port: 443 };
+    for (let again = true;; again = false) {
+        let token = "";
+        if (!server.hub) {
+            try {
+                token = (await conn.currentPass()).token;
+            }
+            catch (err) {
+                warn(`cannot get a VPN pass: ${err.message}`);
+                dialed(false); // offline, maybe, as a new pass was due
+                return null;
+            }
+        }
+        try {
+            const up = await openUpstreamWithRetry(server, token, target);
+            dialed(true);
+            return up;
+        }
+        catch (err) {
+            // the pass refused (passRefused): this connection once more, on the new one currentPass gets, not only the next
+            if (again && err instanceof UpstreamStatusError && err.pass)
+                continue;
+            warn(`upstream connect failed for ${target.host}:${target.port}: ${describe(err)}`);
+            if (!(err instanceof UpstreamStatusError))
+                dialed(false); // its server answered: the network's fine
+            return null;
+        }
+    }
+}
+/**
+ * A tunnel for foxhole's own calls to Mozilla (guardian.ts useTunnel), on the pass in hand: renewing the pass goes
+ * through here, so it can't wait for the new one. Null in relay mode, or with no pass that's still good; through a hub
+ * proxy, on its own login, pass or none.
+ */
+function ownTunnel(conn, target) {
+    const server = conn.server, pass = conn.passInHand;
+    if (server?.hub && !relayed(conn))
+        return openUpstream(server, "", target);
+    return !server || relayed(conn) || !pass ? Promise.resolve(null) : openUpstream(server, pass.token, target);
+}
+/**
+ * A tunnel to `target` through Firefox VPN while it's off (an update's download, ways.ts): to the server last picked or
+ * the catch-all, on a pass got for it (a hub proxy, the one picked: its own login), and a connection of its own (the
+ * ready ones are the proxy's). Its failure says "Firefox VPN: …" (or "the hub's proxy: …") and has no status, which is
+ * the site's answer alone.
+ */
+export async function vpnTunnel(conn, target) {
+    const server = conn.anyServer;
+    const open = async () => openUpstreamWithRetry(server, server.hub ? "" : (await conn.currentPass()).token, target, (s, token, t) => connectTls(s).then((up) => connectThrough(up, s, token, t)));
+    try {
+        // the pass refused (passRefused): once more, on the new one currentPass gets
+        return await open().catch((err) => (err instanceof UpstreamStatusError && err.pass ? open() : Promise.reject(err)));
+    }
+    catch (err) {
+        throw new Error(`${server.hub ? "the hub's proxy" : "Firefox VPN"}: ${describe(err)}`);
+    }
+}
+// ── Whether Firefox VPN carries anything: a connect looks through the server it picked before it's said to be on, and
+// whole-system mode the internet didn't open through looks at why (controller.js, tui.ts). A pass and a server are no
+// proof: a network that blocks the VPN's servers leaves them carrying nothing, while the window would say connected.
+const VPN_CHECKS = [
+    { host: IP_HOST, port: 80, path: "/" },
+    { host: TRACE_HOST, port: 80, path: "/cdn-cgi/trace" },
+];
+const VPN_CHECK_MS = 12_000;
+/** Why Firefox VPN carries nothing (checkVpn). `answered`: its server answers on this network, but refused, or let nothing back. */
+export class VpnCheckError extends Error {
+    answered;
+    constructor(message, answered) {
+        super(message);
+        this.answered = answered;
+    }
+}
+/** A page asked for through `server` on a pass (a hub proxy: its login), plain HTTP in the tunnel: resolves as its answer comes; rejects saying whether the server was reached. */
+function askThrough(server, token, site, ms) {
+    return new Promise((resolve, reject) => {
+        let up = null;
+        let reached = false; // its TLS handshake done: the server answers on this network
+        let done = false;
+        const end = (err) => {
+            if (done)
+                return;
+            done = true;
+            clearTimeout(timer);
+            up?.destroy();
+            if (!err)
+                return resolve();
+            err.reached = reached;
+            reject(err);
+        };
+        const timer = setTimeout(() => end(new Error("timed out")), ms);
+        connectTls(server)
+            .then((s) => {
+            if (done)
+                return void s.destroy();
+            up = s;
+            reached = true;
+            return connectThrough(s, server, token, { host: site.host, port: site.port }).then((t) => {
+                if (done)
+                    return;
+                // any bytes back: inside the server's TLS, nothing on the way could have made them up
+                t.once("data", () => end());
+                t.once("close", () => end(new Error("upstream closed the connection")));
+                t.on("error", (e) => end(e));
+                t.write(`GET ${site.path} HTTP/1.1\r\nHost: ${site.host}\r\nUser-Agent: foxhole\r\nAccept: */*\r\nConnection: close\r\n\r\n`);
+            });
+        })
+            .catch((err) => end(err));
+    });
+}
+/**
+ * The internet through Firefox VPN now: through `server` (the one picked, before it's in use: in global mode its address
+ * pinned first) on `conn`'s pass (a hub proxy, on its own login: no pass), a page asked of ipify and of Cloudflare at
+ * once, for one being down; the first answer does. Throws VpnCheckError when neither comes within `ms`; the pass's own
+ * errors (the sign-in, Guardian) as they are.
+ */
+export async function checkVpn(conn, server, ms = VPN_CHECK_MS, again = true) {
+    const token = server.hub ? "" : (await conn.currentPass()).token;
+    try {
+        await Promise.any(VPN_CHECKS.map((site) => askThrough(server, token, site, ms)));
+    }
+    catch (err) {
+        const tried = err.errors;
+        const refused = tried.find((e) => e instanceof UpstreamStatusError);
+        // the pass refused (passRefused): looked again on a new one, once, as the connect would fail on it
+        if (again && refused?.pass)
+            return checkVpn(conn, server, ms, false);
+        const reached = tried.find((e) => e.reached);
+        const why = server.hub
+            ? refused
+                ? new VpnCheckError(`the hub's proxy refused it: ${refused.message}`, true)
+                : reached
+                    ? new VpnCheckError(`the hub's proxy took the connection, but nothing came back through it (${reached.code ?? reached.message})`, true)
+                    : new VpnCheckError(`the hub's proxy doesn't answer on this network (${tried[0].code ?? tried[0].message}): it seems blocked here`, false)
+            : refused
+                ? new VpnCheckError(`Firefox VPN's server refused it: ${refused.message}`, true)
+                : reached
+                    ? new VpnCheckError(`Firefox VPN's server took the connection, but nothing came back through it (${reached.code ?? reached.message})`, true)
+                    : new VpnCheckError(`Firefox VPN's server doesn't answer on this network (${tried[0].code ?? tried[0].message}): it seems blocked here`, false);
+        log(`vpn check: ${server.hostname}${server.ip ?? server.at ? ` (${server.ip ?? server.at})` : ""}:${server.port}: ${why.message}`);
+        throw why;
+    }
+}
+// ── Which servers answer here (servercheck.ts): each one's TLS handshake, made as a connect makes it (dialServer), with
+// no pass and nothing sent through it. On this network's own internet, as a relay check goes (wayAround): through the
+// tun, every server would answer through the one in use.
+const KNOCK_MS = 8000;
+/**
+ * How many ms `server` takes to answer here: its TLS hello's round trip, which only the server itself can answer (a
+ * filter on the way can take the TCP connection quicker than the server would: guardian.ts dialFirst), and which isn't
+ * its certificate's download, slowed by the other looks at once; on the quickest route of those a connect takes. Null
+ * when no handshake's done within `ms`, or every route's refused; undefined when that can't be told now (global mode's
+ * tun going up or down, or no way around it). `signal`: the look's stopped (servercheck.ts again): its connections
+ * closed at once, and null.
+ */
+export async function knockServer(server, ms = KNOCK_MS, signal) {
+    let target = server;
+    let around = { local: {}, done: async () => { } };
+    if (tunUp()) {
+        // around the tun by its address, as global mode pins a server's (global.ts addServer): an IPv4 one; its bridge's, through one
+        const at = dialled(server);
+        const ip = server.ip ?? (net.isIP(at) ? at : await lookup(at, { family: 4 }).then((a) => a.address, () => undefined));
+        if (!ip || signal?.aborted)
+            return null; // no address: as a connect, it can't be reached
+        const way = await wayAround(ip).catch(() => null);
+        if (!way)
+            return undefined;
+        [target, around] = [{ ...server, ip }, way];
+    }
+    try {
+        const { up, tcp, hello } = await dialServer(target, ms, around.local, true, signal);
+        up.destroy();
+        return Math.max(1, hello ?? tcp); // an older TLS, its keys after the certificate: the connection's own time
+    }
+    catch {
+        return null;
+    }
+    finally {
+        await around.done().catch(() => { });
+    }
+}
+// ── Split tunneling: each connection goes through the VPN or direct, as the rules say (split.ts).
+// foxhole's own lookups and exit-IP check always use the VPN: global mode's DNS rides on the one,
+// the TUI's "ip" row on the other.
+export const OWN_HOSTS = new Set([DOH_HOST, IP_HOST, TRACE_HOST]);
+// Global mode: direct connections leave from the uplink's address, or the tun would take them.
+// directOk: they really do (a probe says so); until then, and if not, they use the VPN.
+let directFrom = null;
+let directOk = true;
+// TEST-NET-1 (RFC 5737) is never routed: a connection to it reaches this proxy only if
+// connections from directFrom loop back through the tun.
+export const PROBE = { host: "192.0.2.1", port: 9 };
+let probing = 0;
+let probeSeen = false;
+/**
+ * Global mode's routes are going up, down or moving: until setDirectFrom, direct sites use the VPN.
+ * Dialed then, a direct connection would go into the tun, come back here, and be dialed again.
+ */
+export function holdDirect() {
+    directOk = false;
+}
+/** Global mode on (`address`: the uplink's) or off (null). With an address, direct sites wait for the probe. */
+export function setDirectFrom(address) {
+    directFrom = address;
+    directOk = !address;
+    if (!address)
+        return;
+    void (async () => {
+        probing++;
+        probeSeen = false;
+        let refused = false;
+        const s = net.connect({ ...PROBE, localAddress: address });
+        // macOS refuses outright a connection whose route would loop ("no route to host"). On Linux it
+        // would loop instead (seen below), so an error there is the far end's answer, not a refusal.
+        s.on("error", (e) => {
+            if (process.platform !== "linux" && ["EHOSTUNREACH", "ENETUNREACH", "EADDRNOTAVAIL"].includes(e.code ?? ""))
+                refused = true;
+        });
+        await new Promise((r) => setTimeout(r, 1000));
+        s.destroy();
+        probing--;
+        if (directFrom !== address)
+            return; // superseded by a network change
+        directOk = !probeSeen && !refused;
+        if (!directOk) {
+            const msg = "direct sites can't get past the tun on this system: they use the VPN";
+            log(`proxy: ${msg}`);
+            sink(msg);
+        }
+    })();
+}
+/** True when direct sites can go direct now (always, outside global mode). */
+export const directReady = () => directOk;
+/** The site a client's first bytes name: a TLS ClientHello's SNI or an HTTP request's Host; null if neither. Pure. */
+export function sniffHost(b) {
+    try {
+        if (b[0] === 0x16 && b[5] === 0x01) {
+            // record header 5, handshake header 4, version 2, random 32; then session id, cipher suites, compressions
+            let p = 43;
+            p += 1 + b[p];
+            p += 2 + b.readUInt16BE(p);
+            p += 1 + b[p];
+            const end = p + 2 + b.readUInt16BE(p);
+            for (p += 2; p + 4 <= end; p += 4 + b.readUInt16BE(p + 2)) {
+                if (b.readUInt16BE(p) !== 0)
+                    continue;
+                // server_name: list length 2, then type 0 (a host name), length 2, the name
+                const len = b.readUInt16BE(p + 7);
+                return b[p + 6] === 0 && p + 9 + len <= b.length ? b.toString("latin1", p + 9, p + 9 + len).toLowerCase() : null;
+            }
+            return null;
+        }
+        const head = b.toString("latin1", 0, Math.min(b.length, 8192));
+        if (!/^[A-Z]+ \S+ HTTP\/1\.[01]\r\n/.test(head))
+            return null;
+        return head.match(/\r\nhost:[ \t]*([^\s:]+)/i)?.[1].toLowerCase() ?? null;
+    }
+    catch {
+        return null; // cut off
+    }
+}
+/** True for the start of WhatsApp's chat: its own protocol, "WA" and its version, maybe after an "ED" routing header. Pure. */
+export const whatsappChat = (b) => /^(WA[\x00-\x1f]|ED\x00\x01)/.test(b.toString("latin1", 0, 4));
+/** A client's first bytes: enough to name the site (a whole ClientHello or HTTP head, maybe over several reads), or what came in `ms`. Leaves the socket paused. */
+function firstBytes(socket, ms = 2000) {
+    return new Promise((resolve) => {
+        let buf = Buffer.alloc(0);
+        const done = () => {
+            clearTimeout(timer);
+            socket.removeListener("data", onData);
+            socket.removeListener("close", done);
+            socket.pause();
+            resolve(buf);
+        };
+        // TLS: the record's length says; HTTP (a method in capitals): the blank line; else nothing to wait for
+        const whole = () => buf[0] === 0x16 ? buf.length >= 5 && buf.length >= 5 + buf.readUInt16BE(3) : buf[0] >= 0x41 && buf[0] <= 0x5a && !whatsappChat(buf) ? buf.includes("\r\n\r\n") : true;
+        const onData = (d) => {
+            buf = Buffer.concat([buf, d]);
+            if (whole() || buf.length >= 16384)
+                done();
+        };
+        const timer = setTimeout(done, ms);
+        socket.on("data", onData);
+        socket.once("close", done);
+    });
+}
+// Global mode's kill switch (global.ts): what goes direct is let out by address before it's dialed
+let allowDirect = null;
+export const setAllowDirect = (fn) => void (allowDirect = fn);
+/** Connects to `target` outside the VPN, within `ms`; in global mode from the uplink's address, past the tun. */
+async function dialDirect(target, ms = UPSTREAM_TIMEOUT_MS) {
+    if (allowDirect) {
+        const ip = net.isIP(target.host) ? target.host : await lookup(target.host, { family: 4 }).then((a) => a.address, () => null);
+        if (!ip)
+            return (warn(`no address found for ${target.host}`), null);
+        await allowDirect(ip);
+        target = { host: ip, port: target.port };
+    }
+    return new Promise((resolve) => {
+        const s = net.connect({ host: target.host, port: target.port, ...(directFrom ? { localAddress: directFrom, family: 4 } : {}) });
+        const fail = (err) => {
+            warn(`direct connect failed for ${target.host}:${target.port}: ${describe(err)}`);
+            s.destroy();
+            resolve(null);
+        };
+        s.setTimeout(ms, () => fail(new Error("timed out")));
+        s.once("error", fail);
+        s.once("connect", () => {
+            s.setTimeout(0);
+            s.removeListener("error", fail);
+            resolve(s);
+        });
+    });
+}
+/**
+ * Opens the way the rules give `target` (from `app`, when known), the VPN tunnel or a direct connection, and sends it
+ * `hello` (the client's first bytes, when they were read first); null (warned) if it can't. foxhole's own hosts always
+ * use the VPN.
+ */
+async function open(conn, target, name, app, hello) {
+    const fake = fakeName(target.host); // relay mode's made-up address, still cached after a switch to the VPN: by name
+    if (fake)
+        target = { host: fake, port: target.port };
+    const ip = net.isIP(target.host) ? target.host : undefined;
+    const site = name ?? (ip ? nameOf(ip) : target.host);
+    if (shieldBlocks(site, ip))
+        return null; // Shield: no warning, nothing counted
+    const via = site && OWN_HOSTS.has(site.toLowerCase()) ? "vpn" : route(site, ip, app);
+    if (via === "probe")
+        return probe(conn, target, site, hello);
+    if (via === "vpn" && hello?.length && PUSH_PORTS.has(target.port) && pushOn())
+        return pushAround(conn, target, site, hello);
+    // Direct where it can be. macOS global mode: a direct site goes around the tun by its DNS answer (relay.ts), but some
+    // connections come through it (an app's own with apps in the rules, the relay's held back for apps listed for the
+    // VPN, an Iranian or Russian address smart found by its range), so the address is routed out the uplink first.
+    // ponytail: macOS routes by address, not app: from then on every app's connections to that address go around the
+    // tun too, till global mode ends. Per-app routing without that needs a Network Extension.
+    const direct = via === "direct" && (directOk || (!!ip && !!pinDirect && !!(await pastTun(ip))));
+    return sent(direct ? await dialDirect(target) : await dial(conn, target), site ?? target.host, direct ? "direct" : "vpn", hello);
+}
+/** Where each upstream connection goes, for its data's count by site (traffic.ts), which splice starts. */
+const routeOf = new WeakMap();
+/** `up`, sent `hello` first, and its site and way noted for the count. */
+function sent(up, name, via, hello) {
+    if (!up)
+        return null;
+    routeOf.set(up, { name, via });
+    if (hello?.length)
+        up.write(hello);
+    return up;
+}
+// ── Save data (smart's probe): a site no list names is tried direct with the client's first bytes. Iran's filter shows
+// as its DNS answering with the filter's own address, as a reset, or as silence; then the site goes through the VPN,
+// and is remembered as blocked for a few days (smart.ts), so it isn't tried again meanwhile.
+const PROBE_MS = 2500;
+/** The first bytes `s` gets within `ms`, or null if it ends, fails or stays silent. Leaves it paused. */
+function firstAnswer(s, ms) {
+    return new Promise((resolve) => {
+        const done = (b) => {
+            clearTimeout(timer);
+            s.removeListener("data", done).removeListener("close", none);
+            s.pause();
+            resolve(b);
+        };
+        const none = () => done(null);
+        const timer = setTimeout(none, ms);
+        s.on("error", () => { }); // a reset is the filter's answer: its "close" says so
+        s.on("data", done).once("close", none);
+    });
+}
+/** Save data: `target` direct if it opens that way with `hello`, else through the VPN. Sends `hello` either way. */
+async function probe(conn, target, site, hello) {
+    const viaVpn = async () => sent(await dial(conn, target), site ?? target.host, "vpn", hello);
+    if (!hello?.length)
+        return viaVpn(); // nothing to try it with: not the web
+    // macOS global mode takes a direct address around the tun for every app till it ends: with it would go whatever
+    // shares it (a CDN's), blocked sites too, past the proxy. So nothing is tried there.
+    if (pinDirect)
+        return viaVpn();
+    let ip = net.isIP(target.host) ? target.host : null;
+    if (!ip) {
+        // the lookup a direct connection makes: Iran's DNS answers a blocked name with its filter's address
+        ip = await lookup(target.host).then((a) => a.address, () => null);
+        if (!ip || filterAddress(ip))
+            return learnBlocked(site), viaVpn();
+    }
+    if (!(await pastTun(ip)))
+        return viaVpn(); // global mode, where direct can't get past the tun: nothing learned
+    // a filtered address can drop the handshake instead: it isn't waited for like a slow site
+    const direct = await dialDirect({ host: ip, port: target.port }, PROBE_MS);
+    if (!direct)
+        return learnBlocked(site), viaVpn();
+    direct.write(hello);
+    const answer = await firstAnswer(direct, PROBE_MS);
+    // plain HTTP: the filter answers with its own page, which links to it
+    if (!answer || answer.includes("10.10.34.3")) {
+        direct.destroy();
+        learnBlocked(site);
+        return viaVpn();
+    }
+    direct.unshift(answer); // the client gets it first, through splice
+    return sent(direct, site ?? target.host, "direct");
+}
+// ── Notifications around the VPN (Split tunneling's switch: split.ts push). Google's push messaging on its own port,
+// directly, stays up as on any network, where through the VPN it's closed every 4.5 minutes (PUSH_PORTS, above). Tried
+// with the client's first bytes, as save data tries a site: no connection that way, or no answer to them (a filter in
+// between), and it goes through the VPN after all, and isn't tried again for a while. Google sees the real IP: off
+// unless picked.
+const PUSH_RETRY_MS = 10 * 60_000;
+let pushRefused = 0; // when the direct way last failed (epoch ms)
+/** `target` (Google's push messaging) directly if it opens that way with `hello`, else through the VPN. Sends `hello` either way. */
+async function pushAround(conn, target, site, hello) {
+    const viaVpn = async () => sent(await dial(conn, target), site ?? target.host, "vpn", hello);
+    // (macOS's global mode takes a direct address around the tun for every app: as probe, nothing's tried there)
+    if (pinDirect || !directOk || Date.now() - pushRefused < PUSH_RETRY_MS)
+        return viaVpn();
+    const direct = await dialDirect(target, PROBE_MS);
+    if (direct) {
+        direct.write(hello);
+        const answer = await firstAnswer(direct, PROBE_MS);
+        if (answer) {
+            direct.unshift(answer); // the client gets it first, through splice
+            return sent(direct, site ?? target.host, "direct");
+        }
+        direct.destroy();
+    }
+    pushRefused = Date.now();
+    return viaVpn();
+}
+// ── Smart DNS (smartdns.ts): another device of the home's, told this computer's address for a site that needs the
+// VPN, connects here on its port 443 or 80. Its first bytes name the site, which goes through the VPN.
+/** A connection that came by smart DNS's answer for a site's `port`: through the VPN to the site its first bytes name. */
+export async function serveByName(socket, conn, port) {
+    socket.on("error", () => socket.destroy());
+    const hello = await firstBytes(socket);
+    const chat = whatsappChat(hello); // names no site, and its servers take it on 443 as on 5222
+    const name = chat ? "g.whatsapp.net" : sniffHost(hello);
+    if (name && shieldBlocks(name))
+        return void socket.destroy(); // Shield
+    // the relay can't: it reads the web with foxhole's own certificate, which a TV doesn't trust
+    const up = name && !socket.destroyed && !relayed(conn) ? sent(await dial(conn, { host: name, port: chat ? 443 : port }), name, "vpn", hello) : null;
+    if (!up)
+        return void socket.destroy();
+    splice(socket, up);
+}
+// ── Blocked or sanctioned? The Split sheet's check of a typed site: its page tried directly and through the VPN, at
+// once. The filter shows as on save data's tries; a refusal of Iran (403, 451) only inside TLS, so the page is asked for.
+const CHECK_MS = 6000;
+/** The status `s` (a connection to `name`'s port 443) gets for `name`'s page, or why it gets none. Closes `s`. */
+function pageOver(s, name) {
+    return new Promise((resolve) => {
+        const t = tls.connect({ socket: s, servername: name, ALPNProtocols: ["http/1.1"] });
+        const done = (r) => {
+            clearTimeout(timer);
+            t.destroy();
+            s.destroy();
+            resolve(r);
+        };
+        const timer = setTimeout(() => done({ fail: "silent" }), CHECK_MS);
+        t.once("secureConnect", () => t.write(`GET / HTTP/1.1\r\nHost: ${name}\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\nConnection: close\r\n\r\n`));
+        t.once("data", (b) => done({ status: Number(/^HTTP\/1\.[01] (\d{3})/.exec(b.toString("latin1"))?.[1]) || 200 }));
+        // a reset is the filter's; anything else (a certificate not the site's, not TLS at all) someone else's answer
+        t.once("error", (e) => done({ fail: e.code === "ECONNRESET" || e.code === "EPIPE" ? "cut" : "tls" }));
+        t.once("close", () => done({ fail: "cut" }));
+    });
+}
+/** `name` tried directly: null if it can't be here (global mode: macOS would route it around the tun for every app). */
+async function tryDirect(name) {
+    if (pinDirect || !directOk)
+        return null;
+    const ip = await lookup(name).then((a) => a.address, () => null);
+    if (!ip)
+        return { fail: "dns" };
+    if (filterAddress(ip))
+        return { fail: "filter" };
+    const s = await dialDirect({ host: ip, port: 443 }, CHECK_MS);
+    return s ? pageOver(s, name) : { fail: "silent" };
+}
+/**
+ * True when the filter stops `name` at the name in its TLS hello, seen from a connection to `target` that opens and
+ * whose handshake is then cut or met with silence. Nothing listening there (a game's server, a call's) says nothing.
+ */
+export async function filteredByName(name, target) {
+    if (pinDirect || !directOk)
+        return false; // global mode: direct can't be tried
+    const s = await dialDirect(target, PROBE_MS);
+    if (!s)
+        return false;
+    return new Promise((resolve) => {
+        const t = tls.connect({ socket: s, servername: name, rejectUnauthorized: false }); // only whether it gets through
+        const done = (filtered) => {
+            clearTimeout(timer);
+            t.destroy();
+            s.destroy();
+            resolve(filtered);
+        };
+        const timer = setTimeout(() => done(true), PROBE_MS);
+        t.once("secureConnect", () => done(false));
+        t.once("error", (e) => done(e.code === "ECONNRESET" || e.code === "EPIPE"));
+        t.once("close", () => done(true));
+    });
+}
+/** `name` tried through the VPN, a few KB of its data. */
+async function tryVpn(conn, name) {
+    const up = dial(conn, { host: name, port: 443 });
+    // a site that doesn't answer keeps the VPN's server trying it (and dial retrying) a long while
+    const s = await Promise.race([up, new Promise((r) => setTimeout(r, CHECK_MS, null))]);
+    if (s)
+        return pageOver(s, name);
+    void up.then((late) => late?.destroy());
+    return { fail: "silent" };
+}
+/** `name` tried directly and (`conn`: connected) through the VPN; null for a way it can't be tried. */
+export async function checkSite(conn, name) {
+    // the sanctioned list meanwhile, for the sites that turn Iran away at sign-in, past a page that opens
+    const lists = Promise.race([refreshLists(countryOf(currentSplit())), new Promise((r) => setTimeout(r, CHECK_MS))]);
+    const [direct, vpn] = await Promise.all([tryDirect(name), conn ? tryVpn(conn, name) : null, lists]);
+    return { direct, vpn };
+}
+// ── The network itself, when the VPN's server doesn't answer: a country can cut its international internet off and
+// keep its own up, as Iran does, and Russia does to its mobile internet (a list of its own sites kept up). Then nothing
+// abroad opens, and it isn't the Wi-Fi, nor Foxhole. The words name no country: they're the same wherever it's used.
+const HOME = {
+    ir: ["www.digikala.com", "www.aparat.com"], // Iran's own, up through a cut
+    ru: ["ya.ru", "vk.com"], // Russia's, on the list it keeps up through a cut
+};
+const WORLD = ["www.cloudflare.com", "www.microsoft.com"]; // abroad, and not filtered in Iran or Russia
+export const NET_CUT = "International internet looks cut off: your country's own sites open, the rest of the world doesn't. It isn't your Wi-Fi, nor Foxhole.";
+export const NET_OFF = "No internet: not even your country's own sites open. Check the Wi-Fi or mobile data.";
+/** The sites at home: those of the country whose sites go direct (smart.ts), or with none picked both countries'. */
+function homeSites() {
+    const country = countryOf(currentSplit());
+    return country ? HOME[country] : [...HOME.ir, ...HOME.ru];
+}
+// A name's lookup still under way (a DNS server that doesn't answer keeps it for 10 s or more): the next look waits on
+// it rather than starting another, so looks every few seconds can't pile lookups up in Node's few threads for them.
+// A failed lookup keeps its code (ENOTFOUND, EAI_AGAIN…): reach's log line says which.
+const looking = new Map();
+function addressOf(host, family) {
+    const key = `${host}/${family}`;
+    let found = looking.get(key);
+    if (!found) {
+        found = lookup(host, { family }).then((a) => a.address, (e) => ({ code: e.code ?? "ENOTFOUND" })).finally(() => looking.delete(key));
+        looking.set(key, found);
+    }
+    return found;
+}
+/** net.connect's lookup, through addressOf: one lookup of a name at a time, however many looks ask for it. */
+const lookupOnce = ((host, opts, cb) => void addressOf(host, directFrom ? 4 : 0).then((ip) => {
+    // a new error for each: Node adds its host and port to the message of the one it's given
+    if (typeof ip !== "string")
+        return cb(Object.assign(new Error(`no address for ${host}`), { code: ip.code }), opts.all ? [] : "", 4);
+    const family = net.isIP(ip);
+    if (opts.all)
+        cb(null, [{ address: ip, family }]);
+    else
+        cb(null, ip, family);
+}));
+/** Whether `host`'s port 443 takes a direct connection within `ms`, and why not. Quiet itself: reach logs what a look found. */
+function knock(host, ms) {
+    return new Promise((resolve) => {
+        let ip = net.isIP(host) ? host : undefined;
+        let named = !!ip, dnsFailed = false;
+        const s = net.connect({ host, port: 443, lookup: lookupOnce, ...(directFrom ? { localAddress: directFrom, family: 4 } : {}) });
+        const done = (why) => {
+            clearTimeout(timer);
+            s.destroy();
+            resolve({ host, ok: !why, ip, why });
+        };
+        const timer = setTimeout(() => done(named ? "timeout" : "DNS timeout"), ms);
+        s.on("lookup", (err, address) => void ((named = true), err ? (dnsFailed = true) : (ip = address)));
+        s.on("error", (err) => done(`${dnsFailed ? "DNS " : ""}${err.code ?? err.message}`));
+        s.once("connect", () => done());
+    });
+}
+/** A knock's answer, as the log has it: "www.cloudflare.com (104.16.124.96) no answer in 4 s". */
+function knockSaid(k, ms) {
+    const why = k.why === "timeout" ? `no answer in ${ms / 1000} s` : k.why === "DNS timeout" ? `no DNS answer in ${ms / 1000} s` : k.why;
+    return `${k.host}${k.ip && k.ip !== k.host ? ` (${k.ip})` : ""} ${k.ok ? "opens" : why}`;
+}
+// The last look that found the internet missing, as logged: its answer and each site's why (not where the names were
+// found, nor the look's time). A look that finds the same isn't logged again, so looks every few seconds while it's
+// gone log only what changes; one that finds it there forgets it, and the next that doesn't is logged.
+let lookLogged = null;
+/**
+ * The network as it is now, looked at directly: "online" as soon as a site abroad opens; null where it can't be told
+ * (global mode with direct connections held, or macOS's, which would route them around the tun for every app, or with
+ * the kill switch on). Not
+ * online, what each site answered is logged (once, while it stays the same): why the window says "You're offline", for
+ * a network the look gets wrong.
+ */
+export async function reach(ms = 4000) {
+    if (pinDirect || allowDirect || !directOk)
+        return null; // the kill switch's: its sites would be let out for good
+    const knocks = (hosts) => hosts.map((host) => knock(host, ms));
+    const opens = (ks) => Promise.any(ks.map((k) => k.then((x) => (x.ok ? x : Promise.reject())))).catch(() => null);
+    const world = knocks(WORLD), home = knocks(homeSites()); // home's meanwhile: asked only if the world doesn't open
+    const atHome = opens(home);
+    const r = (await opens(world)) ? "online" : (await atHome) ? "cut" : "offline";
+    // what the VPN's next dial is told against (dialed): one that works after a look found nothing says the internet's back
+    netSaid = r === "online" ? null : r === "cut" ? NET_CUT : NET_OFF;
+    if (r === "online")
+        lookLogged = null;
+    else {
+        // every site abroad has answered (none opened); at home, all of them offline, and cut off the one that opened
+        const abroad = await Promise.all(world);
+        const atHomeSaid = r === "cut" ? [(await atHome)] : await Promise.all(home);
+        const key = `${r} ${[...abroad, ...(r === "cut" ? [] : atHomeSaid)].map((k) => `${k.host}=${k.why}`).join(" ")}`;
+        if (key !== lookLogged) {
+            lookLogged = key;
+            const said = (ks) => ks.map((k) => knockSaid(k, ms)).join(", ");
+            log(`network check: ${r === "cut" ? "only sites at home open" : "nothing opens"} — abroad: ${said(abroad)}; at home: ${said(atHomeSaid)}`);
+        }
+    }
+    return r;
+}
+/**
+ * Looks at the network (reach) every `ms`, one look at a time, and tells `fn` what each look found, till stop(); now()
+ * looks at once (a network change, a Try again), or right after the look under way.
+ */
+export function watchReach(fn, ms = 2500) {
+    let timer;
+    let looking = false, soon = false, stopped = false;
+    const look = async () => {
+        clearTimeout(timer);
+        if (stopped)
+            return;
+        if (looking)
+            return void (soon = true);
+        looking = true;
+        const r = await reach();
+        looking = false;
+        if (stopped)
+            return;
+        fn(r);
+        if (stopped)
+            return;
+        if (soon)
+            return void ((soon = false), look());
+        timer = setTimeout(look, ms);
+    };
+    timer = setTimeout(look, ms);
+    return { now: () => void look(), stop: () => void ((stopped = true), clearTimeout(timer)) };
+}
+/** NET_CUT or NET_OFF when the network is so, else null (the world opens, or it can't be told: global mode). */
+export async function netState() {
+    const r = await reach(5000);
+    return r === "cut" ? NET_CUT : r === "offline" ? NET_OFF : null;
+}
+let netSink = null;
+let netSaid = null;
+let netAt = 0;
+/** Tells `fn` when the VPN's connections fail for the network's state (netState's words), and null once they work again. */
+export function onNetState(fn) {
+    netSink = fn;
+}
+let troubleSink = null;
+/**
+ * Tells `fn` when the VPN's connections fail while the network's fine, or it can't be told (global mode): the server in
+ * use may be blocked here now, as Iran's filter does to some of them in the evening (controller.js and tui.ts look at
+ * it: servercheck.ts trouble). Twice a minute at most, as the network's looked at.
+ */
+export function onServerTrouble(fn) {
+    troubleSink = fn;
+}
+/** A dial's outcome: failures look at the network, twice a minute at most (a page fails many at once). */
+function dialed(ok) {
+    if (ok) {
+        if (netSaid)
+            netSink?.((netSaid = null));
+        return;
+    }
+    if ((!netSink && !troubleSink) || Date.now() - netAt < 30_000)
+        return;
+    netAt = Date.now();
+    const was = netSaid; // a look sets it to what it finds
+    void netState().then((said) => {
+        if (said !== was)
+            netSink?.((netSaid = said));
+        if (!said)
+            troubleSink?.(); // the internet's there: the server, then
+    });
+}
+/**
+ * The app behind a client of this computer's, when a rule names apps (finding it costs a look at the system's
+ * connections). Not on a phone: Android's VPN does apps itself.
+ */
+const PHONE = process.platform === "android";
+const appOf = (socket, target) => (!PHONE && appsOn() ? appFor(socket, target) : Promise.resolve(undefined));
+// ── Relay mode (relaymode.ts): the web through the user's Apps Script; what isn't HTTP goes direct. Or through the
+// user's bridge Worker (Cloudflare): what's on 80 and 443 through it, the rest direct.
+/** In relay mode, through Google or Cloudflare: not Firefox VPN. */
+const relayed = (conn) => !!(conn.relay || conn.relayWorker);
+// macOS global mode: an address must be routed out the uplink before a direct connection to it (global.ts sets this)
+let pinDirect = null;
+export const setPinDirect = (fn) => void (pinDirect = fn);
+/** macOS's global mode: `ip` routed around the tun for a while (a relay check's), and what takes the route back. */
+let lendDirect = null;
+export const setLendDirect = (fn) => void (lendDirect = fn);
+// The ports where a client's first bytes tell HTTP and TLS apart; elsewhere some protocols wait for the server first
+const WEB_PORTS = new Set([80, 443, 8080, 8443]);
+// This computer and its network: no use sending them to Google
+const LOCAL = /^(localhost|.+\.(localhost|local|lan|home\.arpa)|127\.[\d.]+|10\.[\d.]+|192\.168\.[\d.]+|172\.(1[6-9]|2\d|3[01])\.[\d.]+|169\.254\.[\d.]+|::1|f[cd][0-9a-f]{2}:.*|fe80:.*)$/i;
+/** A direct connection in relay mode. In global mode a site's real address comes through the relay (lookups here give made-up ones). */
+async function relayDirect(conn, target, name) {
+    let host = target.host;
+    if (fakeName(host) || ((directFrom || pinDirect) && !net.isIP(host))) {
+        const real = await realIp(conn, name);
+        if (!real)
+            return (warn(`no address found for ${name}`), null);
+        host = real;
+    }
+    if (!(await pastTun(host)))
+        return (warn(`${name}:${target.port} isn't web traffic, which the relay can't carry, and can't go direct past the tun`), null);
+    return dialDirect({ host, port: target.port });
+}
+/** What a direct connection to `ip` needs in relay mode to get past global mode's tun (macOS: its route pinned), or null if it can't. */
+async function pastTun(ip) {
+    if (pinDirect)
+        return pinDirect(ip).then(() => ({}), () => ({}));
+    if (!directOk)
+        return null;
+    return directFrom ? { localAddress: directFrom, family: 4 } : {};
+}
+setDirectTo(pastTun); // relay mode's own direct connections (YouTube's videos) go the same way
+setDirectDial((conn, host, port) => relayDirect(conn, { host, port }, host)); // its check that a site opens directly
+// A check of the relay (relaymode.ts checking) reaches Google's front around global mode's tun, not through Firefox
+// VPN: from the uplink's address, as direct sites do; on macOS by a route for the front's address, only while the check
+// runs, since every app's connections there take it too. Held, or where direct sites can't get past the tun: through it.
+setAroundTun(tunUp, wayAround);
+/** Global mode's tun is up (or going up or down): a check of this network's own internet must find its way around it. */
+function tunUp() {
+    return !!(directFrom || lendDirect) || !directOk;
+}
+/** The way around global mode's tun to `ip`: the socket's options, and what to call after (macOS: its route back); null: none now. */
+async function wayAround(ip) {
+    if (lendDirect)
+        return { local: {}, done: await lendDirect(ip) };
+    if (!directOk || !directFrom)
+        return null;
+    return { local: { localAddress: directFrom, family: 4 }, done: async () => { } };
+}
+/** Relay mode: a connection the client opened (after its reply), web traffic to the relay, the rest direct. `early`: bytes it already sent. */
+async function relayOpen(conn, socket, target, early) {
+    const app = await appOf(socket, target);
+    let first = early;
+    if (!first.length && WEB_PORTS.has(target.port)) {
+        const got = firstBytes(socket); // listening before it flows: nothing the client sends gets missed
+        socket.resume();
+        first = await got;
+    }
+    else
+        socket.pause(); // until it's spliced: what it sends meanwhile waits
+    if (socket.destroyed)
+        return;
+    const ip = net.isIP(target.host) ? target.host : undefined;
+    const name = sniffHost(first) ?? (ip ? (fakeName(ip) ?? nameOf(ip)) : undefined) ?? target.host;
+    if (shieldBlocks(name, ip))
+        return void socket.destroy(); // Shield
+    const tlsHello = first[0] === 0x16;
+    const web = tlsHello || /^[A-Z]{3,7} \S+ HTTP\/1\.[01]\r\n/.test(first.toString("latin1", 0, 2100));
+    const relayIt = !LOCAL.test(name) && (OWN_HOSTS.has(name) || route(name, ip, app) !== "direct");
+    // Cloudflare: whatever's on the web's ports goes through the Worker as it is, the web or not; but YouTube's pages,
+    // under Shield's YouTube switch, are opened here and their ads taken out, their own connections through the Worker
+    if (conn.relayWorker && relayIt && (target.port === 443 || target.port === 80)) {
+        if (target.port === 443 && youtubeHere(socket) && takesOver(first, name))
+            return serveYoutube(socket, first, name, (host) => workerOpen(conn, host, 443));
+        return workerServe(conn, socket, first, { host: name, port: target.port, tls: tlsHello, web });
+    }
+    if (web && relayIt && !conn.relayWorker)
+        return relayServe(conn, socket, first, { host: name, port: target.port, tls: tlsHello });
+    const up = await relayDirect(conn, target, name);
+    if (!up)
+        return void socket.destroy();
+    if (first.length)
+        up.write(first);
+    splice(socket, up);
+}
+/** YouTube, taken over to take its ads out (youtube.ts): its own connections go the way the rules give them, counted as they go. */
+function youtube(conn, socket, hello, name, app) {
+    serveYoutube(socket, hello, name, async (host) => {
+        const up = await open(conn, { host, port: 443 }, host, app);
+        const r = up && routeOf.get(up);
+        if (r)
+            track(up, r.name, r.via); // its data as it came: compressed, encrypted
+        return up;
+    });
+}
+/** Pipes two sockets into each other until either side closes. */
+function splice(a, b) {
+    // The client hung up while the tunnel was opening (tun2socks quitting, a cancelled
+    // connection): its "close" already fired, so nothing below would ever close the tunnel.
+    if (a.destroyed)
+        return void b.destroy();
+    const r = routeOf.get(b);
+    if (r)
+        track(a, r.name, r.via);
+    a.pipe(b);
+    b.pipe(a);
+    const close = () => {
+        a.destroy();
+        b.destroy();
+    };
+    a.once("close", close);
+    b.once("close", close);
+    b.once("error", close);
+}
+const digest = (l) => createHash("sha256").update(`${l.username}\0${l.password}`).digest();
+/** True if the login given matches, compared in constant time. */
+const sameLogin = (given, want) => !!given && timingSafeEqual(digest(given), digest(want));
+/** The RFC 1929 username/password a SOCKS5 client sent, or null if malformed. */
+function socksLogin(b) {
+    const ulen = b[1] ?? 0;
+    const plen = b[2 + ulen];
+    if (b[0] !== 0x01 || plen === undefined || b.length < 3 + ulen + plen)
+        return null;
+    return { username: b.toString("utf8", 2, 2 + ulen), password: b.toString("utf8", 3 + ulen, 3 + ulen + plen) };
+}
+/** The login in a request's Proxy-Authorization: Basic header, or null. */
+function basicLogin(lines) {
+    const b64 = lines.find((l) => /^proxy-authorization:/i.test(l))?.match(/^[^:]+:\s*basic\s+(\S+)/i)?.[1];
+    if (!b64)
+        return null;
+    const s = Buffer.from(b64, "base64").toString("utf8");
+    const i = s.indexOf(":");
+    return i < 0 ? null : { username: s.slice(0, i), password: s.slice(i + 1) };
+}
+async function handleClient(socket, conn, login) {
+    socket.on("error", () => socket.destroy());
+    const first = await nextChunk(socket);
+    return first[0] === SOCKS_VERSION ? handleSocks(socket, conn, first, login) : handleHttp(socket, conn, first, login);
+}
+async function handleSocks(socket, conn, greeting, login) {
+    const methods = [...greeting.subarray(2, 2 + greeting[1])];
+    if (login || !methods.includes(0x00)) {
+        // Username/password: required with a login, else used only when it's all the client offers
+        if (!methods.includes(0x02))
+            return void socket.end(Buffer.from([SOCKS_VERSION, 0xff])); // no acceptable method
+        socket.write(Buffer.from([SOCKS_VERSION, 0x02]));
+        const given = socksLogin(await nextChunk(socket));
+        if (!given || (login && !sameLogin(given, login)))
+            return void socket.end(Buffer.from([0x01, 0x01]));
+        socket.write(Buffer.from([0x01, 0x00]));
+    }
+    else
+        socket.write(Buffer.from([SOCKS_VERSION, 0x00])); // no authentication required
+    const target = await readRequest(socket);
+    if (target.udp) {
+        // the relay carries only the web, and a hub proxy (hub.ts) only TCP: as before UDP was carried at all, an app's UDP
+        // finds no way and it falls back
+        if (relayed(conn) || conn.server?.hub)
+            return void socket.end(Buffer.from([SOCKS_VERSION, 0x07, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0]));
+        return udpAssociate(socket, conn, pastTun);
+    }
+    if (probing && target.host === PROBE.host && target.port === PROBE.port)
+        return void ((probeSeen = true), socket.destroy());
+    if (relayed(conn)) {
+        replySuccess(socket); // the first bytes, which say where it goes, come only after
+        return relayOpen(conn, socket, target, Buffer.alloc(0));
+    }
+    // tun2socks (global mode) gives only an address. When rules need the site's name, the client's first
+    // bytes have it, exactly even on a CDN address many sites share: a TLS SNI, an HTTP Host. They come
+    // only after the reply, so it goes first.
+    const app = await appOf(socket, target); // before the reply: once it has one, tun2socks' app may be done already
+    let hello = null;
+    let name;
+    // Saving data, every site's first bytes are read so too: they try the direct way (probe). Shield needs names as well,
+    // and its YouTube switch YouTube's, to take it over.
+    const yt = target.port === 443 && youtubeHere(socket);
+    const web = target.port === 443 || target.port === 80;
+    if (web && (((net.isIP(target.host) || probeOn()) && (splitOn() || blockerOn() || yt)) || (yt && TAKEN_OVER.has(target.host)))) {
+        replySuccess(socket);
+        hello = await firstBytes(socket);
+        if (socket.destroyed)
+            return;
+        name = sniffHost(hello) ?? undefined;
+        if (yt && takesOver(hello, name))
+            return youtube(conn, socket, hello, name, app);
+    }
+    else if (PUSH_PORTS.has(target.port) && pushOn()) {
+        // notifications around the VPN: tried with the client's first bytes too (pushAround)
+        replySuccess(socket);
+        hello = await firstBytes(socket);
+        if (socket.destroyed)
+            return;
+    }
+    const up = await open(conn, target, name, app, hello);
+    if (!up) {
+        if (!hello)
+            replyFailure(socket);
+        socket.destroy();
+        return;
+    }
+    if (!hello)
+        replySuccess(socket);
+    splice(socket, up);
+}
+const HTTP_MAX_HEAD = 64 * 1024;
+/** Ends an HTTP client connection with a status line (and any extra header lines). */
+function httpError(socket, status, headers = "") {
+    socket.end(`HTTP/1.1 ${status}\r\n${headers}Content-Length: 0\r\nConnection: close\r\n\r\n`);
+}
+/**
+ * HTTP proxy: CONNECT host:port (https:// sites — end-to-end TLS, we only see
+ * the host) and plain http:// requests in absolute form, which are sent on as
+ * origin-form with the proxy headers removed. One request per connection:
+ * "Connection: close" keeps a reused client socket from reaching the wrong host.
+ */
+async function handleHttp(socket, conn, first, login) {
+    let head = first;
+    while (head.indexOf("\r\n\r\n") < 0) {
+        if (head.length > HTTP_MAX_HEAD)
+            return httpError(socket, "431 Request Header Fields Too Large");
+        head = Buffer.concat([head, await nextChunk(socket)]);
+    }
+    socket.pause(); // hold any body bytes until the tunnel is up (pipe resumes)
+    const end = head.indexOf("\r\n\r\n");
+    const lines = head.toString("latin1", 0, end).split("\r\n");
+    if (login && !sameLogin(basicLogin(lines), login)) {
+        return httpError(socket, "407 Proxy Authentication Required", 'Proxy-Authenticate: Basic realm="lebgoon-vpn"\r\n');
+    }
+    const [method, url, version = "HTTP/1.1"] = lines[0].split(" ");
+    const rest = head.subarray(end + 4);
+    let target;
+    let request = null; // what to send upstream; null = tunnel (CONNECT)
+    if (method === "CONNECT") {
+        const m = url?.match(/^(?:\[([^\]]+)\]|([^:]+)):(\d+)$/);
+        if (!m)
+            return httpError(socket, "400 Bad Request");
+        target = { host: m[1] ?? m[2], port: Number(m[3]) };
+        if (shieldBlocks(target.host))
+            return httpError(socket, "403 Forbidden"); // Shield
+        if (relayed(conn)) {
+            socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+            return relayOpen(conn, socket, target, rest);
+        }
+    }
+    else {
+        let u;
+        try {
+            u = new URL(url ?? "");
+        }
+        catch {
+            return httpError(socket, "400 Bad Request");
+        }
+        if (u.protocol !== "http:")
+            return httpError(socket, "400 Bad Request");
+        target = { host: u.hostname.replace(/^\[|\]$/g, ""), port: Number(u.port || 80) };
+        if (shieldBlocks(target.host))
+            return httpError(socket, "403 Forbidden"); // Shield
+        // relay mode: the request as it came, absolute URL and all (it says where each one on this connection goes)
+        if (relayed(conn) && !LOCAL.test(target.host) && (OWN_HOSTS.has(target.host) || route(target.host, undefined, await appOf(socket, target)) !== "direct")) {
+            return relayServe(conn, socket, head, { ...target, tls: false });
+        }
+        const headers = lines.slice(1).filter((l) => !/^(proxy-[^:]*|connection|keep-alive):/i.test(l));
+        request = Buffer.concat([
+            Buffer.from(`${method} ${u.pathname}${u.search} ${version}\r\n${[...headers, "Connection: close"].join("\r\n")}\r\n\r\n`, "latin1"),
+            rest,
+        ]);
+    }
+    const yt = !request && target.port === 443 && TAKEN_OVER.has(target.host) && youtubeHere(socket); // Shield's YouTube switch
+    if (yt || (!request && !relayed(conn) && probeOn() && (target.port === 443 || target.port === 80))) {
+        // saving data: the client's first bytes try the direct way (probe), and they come only after the 200; YouTube's say
+        // whether it's taken over
+        const app = await appOf(socket, target);
+        socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        let hello = rest;
+        if (!hello.length) {
+            const got = firstBytes(socket);
+            socket.resume();
+            hello = await got;
+        }
+        if (socket.destroyed)
+            return;
+        const name = sniffHost(hello) ?? undefined;
+        if (yt && takesOver(hello, name))
+            return youtube(conn, socket, hello, name, app);
+        const up = await open(conn, target, name, app, hello);
+        if (!up)
+            return void socket.destroy();
+        return splice(socket, up);
+    }
+    const up = relayed(conn) ? await relayDirect(conn, target, target.host) : await open(conn, target, undefined, await appOf(socket, target), request);
+    if (!up)
+        return httpError(socket, "502 Bad Gateway");
+    if (request) {
+        if (relayed(conn))
+            up.write(request); // open sent it already
+    }
+    else {
+        socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (rest.length)
+            up.write(rest);
+    }
+    splice(socket, up);
+}
+/**
+ * Starts the local SOCKS5 + HTTP proxy. Resolves once it is listening. `login` gives the
+ * username/password a client (by its address) must sign in with, or null for none. `own`: it listens at a second
+ * port too, of its own choosing and for this device alone, where what comes in is carried as it is (youtube.ts asIs):
+ * the desktop app's window plays the news' videos through it.
+ */
+export async function startProxy(conn, host = "127.0.0.1", port = 1080, login = () => null, own = false) {
+    // macOS and Windows let 127.0.0.1:port be taken while another program listens on *:port, which then silently
+    // loses this computer's connections to us: refuse a port something already answers on
+    if (port && (await answers(port))) {
+        throw Object.assign(new Error(`port ${port} is already in use by another program (or another Foxhole)`), { code: "EADDRINUSE" });
+    }
+    const sockets = new Set();
+    const accept = (socket) => {
+        sockets.add(socket);
+        socket.once("close", () => sockets.delete(socket));
+        handleClient(socket, conn, login(socket.remoteAddress)).catch(() => socket.destroy());
+    };
+    const server = net.createServer(accept);
+    const door = own ? net.createServer((socket) => (asIs.add(socket), accept(socket))) : null;
+    return new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(port, host, async () => {
+            const addr = server.address();
+            // the window's port: without it (none to be had) its videos come the way the system has, and the VPN's on all the same
+            const ownPort = !door
+                ? 0
+                : await new Promise((res) => {
+                    door.on("error", () => res(0)); // (and whatever it says once it's open: a connection of the window's, lost)
+                    door.listen(0, "127.0.0.1", () => res(door.address().port));
+                });
+            listsVia({ host: host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host, port: addr.port }); // smart's new lists come through the VPN
+            const tunnel = (h, p) => ownTunnel(conn, { host: h, port: p });
+            useTunnel(tunnel); // Mozilla's calls too, while it runs
+            resolve({
+                port: addr.port,
+                own: ownPort,
+                // server.close() alone waits for every client to hang up, and browsers keep
+                // connections open, so drop them (each one's tunnel closes with it).
+                close: () => new Promise((res) => {
+                    server.close(() => res());
+                    if (ownPort)
+                        door.close();
+                    if (tunnelInUse() === tunnel)
+                        useTunnel(null); // not a newer proxy's
+                    for (const s of sockets)
+                        s.destroy();
+                    closeWarm();
+                    closeUdp();
+                    saveTraffic(); // the closed connections' data is in now
+                }),
+                reset: () => {
+                    for (const s of sockets)
+                        s.destroy();
+                },
+            });
+        });
+    });
+}

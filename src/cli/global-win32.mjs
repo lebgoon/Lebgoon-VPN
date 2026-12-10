@@ -1,0 +1,519 @@
+// Windows global routing. Same plan as the Linux/macOS paths, with Windows tools:
+// tun2socks creates a Wintun adapter, `netsh` gives it an address and steers
+// traffic (0/1 + 128/1 beat the default route without replacing it), an NRPT
+// rule sends every DNS lookup to the DoH forwarder on 127.0.0.1:53, and firewall
+// rules block IPv6 and QUIC so apps fall back to IPv4 TCP (what the tunnel carries).
+// Needs Administrator rights: the app's own when it runs elevated, else a helper Windows' admin
+// prompt starts (uacPriv). Nothing here survives a reboot except the NRPT and firewall rules,
+// which `restoreWindows()` removes, and the restore task, as Windows starts (winRestoreScript).
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
+import { lookup } from "node:dns/promises";
+import net, {} from "node:net";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import readline from "node:readline";
+import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { basename, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { startDnsForwarder } from "./dns.mjs";
+import { PRIVATE_CIDRS, DOH_HOST, stopProcess, directPriv, OtherVpnError, runningVpnApps, SPLIT_ROUTES, addressOf, guardianAddress } from "./global.mjs";
+import { pinGuardian } from "./guardian.mjs";
+import { WIN_KS_RULES } from "./killswitch.mjs";
+import { logStream } from "./log.mjs";
+import { isSea } from "./sea-assets.mjs";
+const exec = promisify(execFile);
+const TUN = "lebgoon0";
+const TUN_ADDR = "198.18.0.1";
+const TUN_MASK = "255.254.0.0"; // /15, as on Linux
+const TAG = "lebgoon-vpn"; // names our firewall rules and NRPT rule, for cleanup
+/** argv running a PowerShell script (single quotes only: no argv escaping surprises). */
+export const ps = (script) => [
+    "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script,
+];
+async function psOut(script) {
+    const [cmd, ...args] = ps(script);
+    return (await exec(cmd, args, { windowsHide: true })).stdout.trim();
+}
+/** True if this process runs elevated (as Administrator). */
+export async function isWindowsAdmin() {
+    try {
+        const out = await psOut("([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)");
+        return out === "True";
+    }
+    catch {
+        return false;
+    }
+}
+// The uplink Windows would use for the internet, plus any split routes already present.
+export const UPLINK_PS = [
+    "$r = Find-NetRoute -RemoteIPAddress 1.1.1.1 -ErrorAction Stop | Where-Object { $_.NextHop } | Select-Object -First 1",
+    "$a = Get-NetAdapter -InterfaceIndex $r.ifIndex -ErrorAction SilentlyContinue",
+    "$s = @(Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -in '0.0.0.0/1','128.0.0.0/1' }).Count",
+    "[pscustomobject]@{ ifIndex = $r.ifIndex; alias = $r.InterfaceAlias; gw = $r.NextHop; desc = [string]$a.InterfaceDescription; split = $s } | ConvertTo-Json -Compress",
+].join("; ");
+/** Parses UPLINK_PS's JSON. Pure. */
+export function parseWinUplink(json) {
+    try {
+        const o = JSON.parse(json);
+        if (typeof o.ifIndex !== "number" || !o.alias)
+            return null;
+        const gw = o.gw && o.gw !== "0.0.0.0" ? o.gw : null;
+        return { ifIndex: o.ifIndex, alias: o.alias, desc: o.desc ?? "", gw, split: o.split ?? 0 };
+    }
+    catch {
+        return null;
+    }
+}
+/**
+ * For the network-change check, in one PowerShell run: the uplink past our own adapter
+ * (its 0/1 routes would win Find-NetRoute), and the adapter the VPN server routes via.
+ */
+export const watchPs = (serverIp) => [
+    "$i = { param($n) Get-NetIPInterface -InterfaceIndex $n -AddressFamily IPv4 -ErrorAction SilentlyContinue }",
+    `$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceAlias -ne '${TUN}' -and (& $i $_.ifIndex).ConnectionState -eq 'Connected' } | Sort-Object { $_.RouteMetric + (& $i $_.ifIndex).InterfaceMetric } | Select-Object -First 1`,
+    `$v = (Find-NetRoute -RemoteIPAddress '${serverIp}' -ErrorAction SilentlyContinue | Where-Object { $_.NextHop } | Select-Object -First 1).InterfaceAlias`,
+    "if ($r) { [pscustomobject]@{ ifIndex = $r.ifIndex; alias = $r.InterfaceAlias; gw = $r.NextHop; via = [string]$v } | ConvertTo-Json -Compress }",
+].join("; ");
+/** Parses watchPs's JSON; null when offline. Pure. */
+export function parseWinWatch(json) {
+    const up = parseWinUplink(json);
+    return up ? { up, via: JSON.parse(json).via ?? "" } : null;
+}
+/** True when the pins no longer lead out through the uplink: it moved, or the server routes into our adapter. Pure. */
+export function winNeedsRepin(pinnedTo, now) {
+    return now.up.ifIndex !== pinnedTo.ifIndex || now.up.gw !== pinnedTo.gw || now.via === TUN;
+}
+/** Adapter name/description of a VPN (we must not treat it as the real uplink). Pure. */
+export function isWinVpnAdapter(alias, desc) {
+    return /wintun|wireguard|tap-windows|openvpn|tunnel|vpn|nordlynx|proton|fortinet|cisco anyconnect|globalprotect|pangp|juniper|zerotier|tailscale/i
+        .test(`${alias} ${desc}`);
+}
+/** Another full-tunnel VPN: the uplink is a VPN adapter, or 0/1 split routes exist. Pure. */
+export const winConflictingVpn = (r) => r.split > 0 || isWinVpnAdapter(r.alias, r.desc);
+/** netsh argv adding (or deleting) `prefix` via the uplink. Pure. */
+export function pinRoute(op, prefix, up) {
+    const p = prefix.includes("/") ? prefix : `${prefix}/32`;
+    return [
+        "netsh", "interface", "ipv4", op, "route", `prefix=${p}`, `interface=${up.ifIndex}`,
+        ...(up.gw ? [`nexthop=${up.gw}`] : []), "store=active",
+    ];
+}
+export const NRPT_ADD = `Add-DnsClientNrptRule -Namespace '.' -NameServers '127.0.0.1' -Comment '${TAG}'; Clear-DnsClientCache`;
+export const DNS_FLUSH = "Clear-DnsClientCache";
+/** netsh/PowerShell argv that remove everything a crashed session may have left behind. Pure. */
+export function planStaleCleanup() {
+    return [
+        ps(`Get-DnsClientNrptRule | Where-Object { $_.Comment -eq '${TAG}' } | Remove-DnsClientNrptRule -Force; Clear-DnsClientCache`),
+        ["netsh", "advfirewall", "firewall", "delete", "rule", `name=${TAG}`],
+    ];
+}
+async function waitFor(what, probe, ms = 10000) {
+    const end = Date.now() + ms;
+    for (;;) {
+        try {
+            await probe();
+            return;
+        }
+        catch {
+            if (Date.now() > end)
+                throw new Error(`timed out waiting for ${what}`);
+        }
+        await new Promise((r) => setTimeout(r, 300));
+    }
+}
+/** Removes what an earlier, killed session left behind (DNS rule, firewall rules, adapter routes). */
+export async function restoreWindows(priv) {
+    for (const argv of planStaleCleanup())
+        await priv.run(argv, true);
+    // A tun2socks left running keeps the adapter and its 0/1 routes alive.
+    await priv.run(["taskkill", "/F", "/IM", "tun2socks.exe"], true);
+}
+// Counts foxhole's NRPT rules. Reading them may be refused to a user who isn't an administrator: then the registry
+// they're kept in, which any user may read. Single quotes only, as ps() wants.
+const NRPT_COUNT = String.raw `$n = 0; try { $n = @(Get-DnsClientNrptRule -ErrorAction Stop | Where-Object { $_.Comment -eq '${TAG}' }).Count } catch {}; ` +
+    String.raw `if (-not $n) { $n = @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig' -ErrorAction SilentlyContinue | Get-ItemProperty | Where-Object { $_.Comment -eq '${TAG}' }).Count }; $n`;
+/** How many of foxhole's NRPT rules are in: each sends every lookup to a session's forwarder. No Administrator needed. */
+export async function nrptRuleLeft() {
+    return Number(await psOut(NRPT_COUNT)) || 0;
+}
+/** Where the network helper (helper.ts) and the restore task's script live: only administrators may write there. */
+export const WIN_DIR = join(process.env.ProgramFiles ?? "C:\\Program Files", "LEBGOON VPN Helper");
+export const RESTORE_TASK = "lebgoon-restore";
+export const WIN_RESTORE = join(WIN_DIR, "restore.ps1");
+/**
+ * The restore task's script: run as SYSTEM as Windows starts, and as anyone signs in (Fast Startup's "shut down" isn't a
+ * start to the task scheduler). A whole-system session's NRPT rule sends every lookup to its forwarder, on 127.0.0.1:53
+ * in Foxhole itself, and Windows keeps the rule: a computer that went off with the session on, or a Foxhole killed with
+ * no one left to undo it, has no DNS until it goes (seen: "You're offline" from Foxhole too). This takes the rule and
+ * the session's firewall rules away, unless a session's on (its adapter, there from its start to its end, or its
+ * forwarder answering). They're read before that look, so a session coming on meanwhile keeps its own. The kill
+ * switch's too (killswitch.ts): a restart ends one Foxhole never took off, as on Linux and macOS, where none outlives one.
+ */
+export const winRestoreScript = () => `# LEBGOON VPN restore: as Windows starts and as anyone signs in, removes what a whole-system session that never stopped left. Nothing else.
+$ErrorActionPreference = 'SilentlyContinue'
+$rules = @(Get-DnsClientNrptRule | Where-Object { $_.Comment -eq '${TAG}' })
+$fw = @(Get-NetFirewallRule -DisplayName ${[TAG, ...WIN_KS_RULES].map((n) => `'${n}'`).join(", ")})
+if (-not ($rules.Count + $fw.Count)) { exit 0 }
+if (@(Get-NetAdapter -Name '${TUN}' | Where-Object { $_.Status -ne 'Not Present' }).Count) { exit 0 }
+$c = New-Object Net.Sockets.TcpClient
+try { if ($c.ConnectAsync('127.0.0.1', 53).Wait(1000)) { exit 0 } } catch {}
+$c.Dispose()
+$rules | Remove-DnsClientNrptRule -Force
+$fw | Remove-NetFirewallRule
+Clear-DnsClientCache
+`;
+/** The elevated PowerShell lines that put the restore task in: single quotes only, as ps() wants. */
+export const winRestoreInstall = () => {
+    const quote = (s) => `'${s.replaceAll("'", "''")}'`;
+    const file = `-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${WIN_RESTORE}"`;
+    return [
+        `$ErrorActionPreference = 'Stop'`,
+        `New-Item -ItemType Directory -Force ${quote(WIN_DIR)} | Out-Null`,
+        `[IO.File]::WriteAllBytes(${quote(WIN_RESTORE)}, [Convert]::FromBase64String('${Buffer.from(winRestoreScript()).toString("base64")}'))`,
+        `$ra = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ${quote(file)}`,
+        `$rt = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn))`,
+        `$rp = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest`,
+        `$rs = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5)`,
+        `Register-ScheduledTask -TaskName '${RESTORE_TASK}' -Action $ra -Trigger $rt -Principal $rp -Settings $rs -Force | Out-Null`,
+    ];
+};
+/** Whether the restore task's script is in, as this Foxhole has it. */
+export function restoreInstalled() {
+    try {
+        return readFileSync(WIN_RESTORE, "utf8") === winRestoreScript();
+    }
+    catch {
+        return false;
+    }
+}
+// ── Not elevated: Windows' admin prompt (UAC) starts foxhole again as Administrator, as a helper that
+// runs the networking commands the app sends it over a named pipe, one JSON line each way per message.
+/** The hidden command that runs the helper (cli.ts). */
+export const HELPER_CMD = "elevated-helper";
+/**
+ * Asks in Windows' admin prompt for the helper, and resolves once it's connected; rejects if the prompt
+ * is declined. The helper exits with close() (the session's stop()), or as the app goes.
+ */
+export async function uacPriv() {
+    // only the helper is told the pipe's name
+    return viaPipe(`\\\\.\\pipe\\lebgoon-vpn-${randomBytes(16).toString("hex")}`, async (pipe) => {
+        // An elevated process doesn't inherit the environment, so an elevated PowerShell sets the variable that
+        // has the desktop app's Electron run as plain Node (as on macOS), then starts the helper.
+        const q = (s) => `'${s.replaceAll("'", "''")}'`;
+        const helper = isSea()
+            ? `& ${q(process.execPath)} ${HELPER_CMD} ${q(pipe)}`
+            : `$env:ELECTRON_RUN_AS_NODE=1; & ${q(process.execPath)} ${q(fileURLToPath(new URL("./cli.mjs", import.meta.url)))} ${HELPER_CMD} ${q(pipe)}`;
+        const args = `-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ${helper}`;
+        // Process.Start, not Start-Process: its error keeps the Win32 code, so exit 2 says the prompt was declined (ERROR_CANCELLED)
+        const [cmd, ...rest] = ps(`$p = New-Object Diagnostics.ProcessStartInfo powershell.exe, ${q(args)}; $p.Verb = 'runas'; $p.UseShellExecute = $true; $p.WindowStyle = 'Hidden'; ` +
+            `try { [void][Diagnostics.Process]::Start($p) } catch { $e = $_.Exception.GetBaseException(); if ($e.NativeErrorCode -eq 1223) { exit 2 }; $e.Message; exit 1 }`);
+        await exec(cmd, rest, { windowsHide: true }).catch((err) => {
+            throw new Error(err.code === 2 ? "not allowed in Windows' admin prompt" : `Windows' admin prompt: ${err.stdout?.trim() || err.message}`);
+        });
+    });
+}
+/** Listens on `pipe`, has `start` start a helper, and gives what talks to the first one that connects. */
+async function viaPipe(pipe, start, again = 0) {
+    let take;
+    const connected = new Promise((resolve) => (take = resolve));
+    const server = net.createServer((sock) => (server.close(), take(sock))); // the first one only
+    await new Promise((resolve, reject) => server.once("error", reject).listen(pipe, resolve));
+    let repeat;
+    try {
+        await start(pipe);
+        if (again)
+            repeat = setInterval(() => void start(pipe).catch(() => { }), again);
+        // 90 s: PowerShell can take over 30 s to start on a busy computer (seen with a big copy, its files being scanned)
+        const late = new Promise((_, reject) => setTimeout(reject, 90_000, new Error("the admin helper didn't start")).unref());
+        return pipePriv(await Promise.race([connected, late]));
+    }
+    finally {
+        clearInterval(repeat);
+        server.close();
+    }
+}
+/** The network helper's scheduled task (helper.ts), on its pipe: no prompt. */
+export async function taskPriv(task) {
+    for (let tries = 30;; tries--) {
+        try {
+            // /run says SUCCESS but does nothing while Windows still counts the last run, so again until it connects (one runs at a time)
+            return await viaPipe(`\\\\.\\pipe\\${task}`, () => exec("schtasks", ["/run", "/tn", task], { windowsHide: true }), 5000);
+        }
+        catch (err) {
+            // the last session's helper hasn't gone yet (its pipe's name stays taken until then): a stop and start, or a crash
+            if (err.code !== "EADDRINUSE" || !tries)
+                throw err;
+            await new Promise((r) => setTimeout(r, 500));
+        }
+    }
+}
+/** This user's SID: what names the helper's task and pipe. */
+export const windowsSid = () => psOut("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value");
+/** Whether `task` is there for this user to start. */
+export const taskExists = (task) => exec("schtasks", ["/query", "/tn", task], { windowsHide: true }).then(() => true, () => false);
+/** The app's end of the helper's pipe, as a Priv. */
+export function pipePriv(sock) {
+    const runs = new Map();
+    const kids = new Map();
+    let ids = 0;
+    let open = true;
+    const exited = (id, [code, signal]) => {
+        const kid = kids.get(id);
+        if (!kid)
+            return;
+        kids.delete(id);
+        kid.exitCode = code;
+        kid.signalCode = signal;
+        kid.emit("exit", code, signal);
+    };
+    // The helper is gone (killed?): whatever waits on it ends, and its children count as gone with it.
+    const gone = () => {
+        open = false;
+        for (const [id, done] of runs)
+            runs.delete(id), done("the admin helper stopped");
+        for (const id of kids.keys())
+            exited(id, [null, "SIGKILL"]);
+    };
+    const send = (m) => (open ? void sock.write(`${JSON.stringify(m)}\n`) : gone());
+    sock.on("error", () => { }).on("close", gone);
+    readline.createInterface({ input: sock }).on("line", (line) => {
+        const m = JSON.parse(line);
+        if (m.exit)
+            return exited(m.id, m.exit);
+        if (m.stderr)
+            return void kids.get(m.id)?.stderr.write(m.stderr);
+        runs.get(m.id)?.(m.error);
+        runs.delete(m.id);
+    });
+    return {
+        run: (argv, quiet = false) => new Promise((resolve, reject) => {
+            const id = ++ids;
+            runs.set(id, (error) => (error && !quiet ? reject(new Error(error)) : resolve()));
+            send({ id, run: argv });
+        }),
+        spawn: (argv) => {
+            const id = ++ids;
+            const kid = Object.assign(new EventEmitter(), {
+                exitCode: null, signalCode: null, stderr: new PassThrough(), kill: () => (send({ id, kill: true }), true),
+            });
+            logStream(basename(argv[0]), kid.stderr);
+            kids.set(id, kid);
+            send({ id, spawn: argv });
+            // ponytail: a stand-in with only what WindowsRouting and stopProcess use ("exit", exitCode, signalCode, kill)
+            return kid;
+        },
+        close: () => void sock.end(),
+    };
+}
+/**
+ * The helper, run as Administrator by cli.ts: runs what the app sends over `pipe` until the app closes it.
+ * If the app went without stopping global mode (killed, crashed), it undoes that as `foxhole restore` would.
+ */
+export async function serveElevated(pipe) {
+    const sock = net.connect(pipe);
+    const kids = new Map();
+    const send = (m) => void (sock.writable && sock.write(`${JSON.stringify(m)}\n`));
+    readline.createInterface({ input: sock }).on("line", (line) => {
+        const { id, run, spawn: argv, kill } = JSON.parse(line);
+        if (run)
+            directPriv().run(run).then(() => send({ id }), (err) => send({ id, error: err.message }));
+        if (kill)
+            kids.get(id)?.kill();
+        if (!argv)
+            return;
+        const p = spawn(argv[0], argv.slice(1), { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
+        kids.set(id, p);
+        const done = (...exit) => kids.delete(id) && send({ id, exit });
+        p.stderr.on("data", (d) => send({ id, stderr: d.toString() }));
+        p.on("exit", done).on("error", (err) => (send({ id, stderr: `${err.message}\n` }), done(-1, null)));
+    });
+    await new Promise((resolve) => sock.on("error", () => { }).on("close", resolve));
+    if (!kids.size)
+        return;
+    for (const p of kids.values())
+        p.kill(); // tun2socks: its adapter and the routes on it go with it
+    for (const argv of planStaleCleanup())
+        await directPriv().run(argv, true);
+}
+export class WindowsRouting {
+    #o;
+    #undo = []; // privileged commands reversing what start() did
+    #pinUndo = []; // the same for the routes tied to the uplink, redone on a network change
+    #directDns = false; // DNS not tunnelled: the resolvers are pinned too
+    #orig = null;
+    #pinnedIps = []; // VPN server + Guardian, kept across re-pins
+    #resolvers = []; // direct DNS's, pinned too
+    #t2s = null;
+    #dns = null;
+    constructor(o) {
+        this.#o = o;
+    }
+    /** The uplink's interface, as networkInterfaces() names it: split tunneling's direct sites leave from its address. */
+    device() {
+        return this.#orig?.alias ?? null;
+    }
+    async start(onExit) {
+        const { priv, server, force, proxyHost, proxyPort } = this.#o;
+        const up = parseWinUplink(await psOut(UPLINK_PS).catch(() => ""));
+        if (!up)
+            throw new Error("No default route found; are you online?");
+        if (winConflictingVpn(up) && !force) {
+            const dev = isWinVpnAdapter(up.alias, up.desc) ? up.alias : SPLIT_ROUTES;
+            throw new OtherVpnError(dev, await runningVpnApps(dev));
+        }
+        await restoreWindows(priv); // a crashed earlier run must not stack on top of this one
+        // and what this one leaves if it never stops goes as Windows starts again. The network helper's task puts it in
+        // with itself (helper.ts winInstall) and refuses this, quietly; Administrator already, or the admin prompt's helper, put it in here
+        if (!restoreInstalled())
+            await priv.run(ps(winRestoreInstall().join("; ")), true);
+        const serverIp = await addressOf(server); // a door's is its own, a bridged one's its bridge's (serverlist.ts)
+        server.ip = serverIp;
+        // Guardian too, while DNS still works: renewing the pass must not need the tunnel.
+        const guardianIp = await guardianAddress();
+        pinGuardian(guardianIp);
+        this.#pinnedIps = [...new Set([serverIp, guardianIp])];
+        this.#orig = up;
+        const step = async (add, del) => {
+            await priv.run(add);
+            this.#undo.push(del);
+        };
+        await this.#pin(up);
+        this.#t2s = priv.spawn([this.#o.tun2socksPath, "--device", TUN, "--proxy", `socks5://${proxyHost}:${proxyPort}`]);
+        this.#t2s.on("exit", onExit);
+        // 60 s: Windows took 4 to 32 s to create it on a busy 4 GB VM
+        await waitFor(`the ${TUN} adapter to appear`, () => psOut(`Get-NetAdapter -Name '${TUN}' -ErrorAction Stop`), 60_000);
+        await priv.run(["netsh", "interface", "ipv4", "set", "address", `name=${TUN}`, "source=static", `address=${TUN_ADDR}`, `mask=${TUN_MASK}`]);
+        await priv.run(["netsh", "interface", "ipv4", "set", "interface", `interface=${TUN}`, "metric=1"], true);
+        let dns;
+        try {
+            await this.#tunnelDns();
+            dns = `tunnelled (DoH via ${DOH_HOST})`;
+        }
+        catch (err) {
+            // Fall back to pinning the current resolvers to the real uplink (a DNS leak).
+            this.#directDns = true;
+            const ips = await this.#pinResolvers(up);
+            dns = `direct: ${ips.join(", ") || "system"} (${err.message} — DNS may be visible locally)`;
+        }
+        for (const half of ["0.0.0.0/1", "128.0.0.0/1"]) {
+            await step(["netsh", "interface", "ipv4", "add", "route", `prefix=${half}`, `interface=${TUN}`, "metric=1", "store=active"], ["netsh", "interface", "ipv4", "delete", "route", `prefix=${half}`, `interface=${TUN}`, "store=active"]);
+        }
+        // The upstream is IPv4 TCP only. Block global IPv6 so apps fall back to IPv4
+        // (through the tunnel), and QUIC (UDP 443) so browsers fall back to TCP at once.
+        // The firewall answers immediately, so nothing hangs waiting for a timeout.
+        const fw = (extra) => ["netsh", "advfirewall", "firewall", "add", "rule", `name=${TAG}`, "dir=out", "action=block", ...extra];
+        const delFw = ["netsh", "advfirewall", "firewall", "delete", "rule", `name=${TAG}`];
+        try {
+            await step(fw(["protocol=any", "remoteip=2000::/3"]), delFw);
+            await priv.run(fw(["protocol=UDP", "remoteport=443"]));
+            const off = await psOut("@(Get-NetFirewallProfile | Where-Object { -not $_.Enabled }).Count").catch(() => "0");
+            if (off !== "0")
+                dns += " · Windows Firewall is off: IPv6 NOT blocked, may bypass the VPN";
+        }
+        catch {
+            dns += " · IPv6 NOT blocked, may bypass the VPN";
+        }
+        return { serverIp, dns };
+    }
+    /** Routes `prefix` out the uplink, recording how to undo it in #pinUndo. */
+    async #pinRoute(prefix, up) {
+        // As Linux's "replace": a killed session's pin of this address would fail the add ("The object already exists").
+        // Not a range: one already there may be the user's own.
+        if (!prefix.includes("/"))
+            await this.#o.priv.run(pinRoute("delete", prefix, up), true);
+        await this.#o.priv.run(pinRoute("add", prefix, up));
+        this.#pinUndo.push(pinRoute("delete", prefix, up));
+    }
+    /** Pins the VPN server, Guardian and the private ranges to the uplink. */
+    async #pin(up) {
+        for (const ip of this.#pinnedIps)
+            await this.#pinRoute(ip, up);
+        for (const cidr of PRIVATE_CIDRS) {
+            await this.#pinRoute(cidr, up).catch(() => {
+                /* route already present */
+            });
+        }
+    }
+    /** Pins one more VPN server (a country switch), kept across re-pins. */
+    async pin(ip) {
+        if (this.#pinnedIps.includes(ip))
+            return;
+        await this.#pinRoute(ip, this.#orig);
+        this.#pinnedIps.push(ip);
+    }
+    /** Pins the resolvers the system uses now (direct DNS); returns them. */
+    async #pinResolvers(up) {
+        const out = await psOut("Get-DnsClientServerAddress -AddressFamily IPv4 | ForEach-Object { $_.ServerAddresses } | Sort-Object -Unique").catch(() => "");
+        const ips = out.split(/\s+/).filter((ip) => /^\d{1,3}(\.\d{1,3}){3}$/.test(ip) && !ip.startsWith("127."));
+        for (const ip of ips)
+            await this.#pinRoute(ip, up).catch(() => { });
+        this.#resolvers = ips;
+        return ips;
+    }
+    /** What the session reaches around the tunnel, which the kill switch lets out (killswitch.ts): the pins. */
+    allowed() {
+        return [...this.#pinnedIps, ...this.#resolvers];
+    }
+    /** DNS isn't tunnelled: the kill switch mustn't refuse it (its resolvers are among the pins). */
+    get directDns() {
+        return this.#directDns;
+    }
+    async uplink() {
+        return parseWinWatch(await psOut(watchPs(this.#pinnedIps[0])).catch(() => ""));
+    }
+    async broken(now) {
+        return winNeedsRepin(this.#orig, now);
+    }
+    // DNS needs nothing here: the NRPT rule and the firewall rules aren't tied to an adapter.
+    async repin({ up }) {
+        const { priv } = this.#o;
+        // Stale pins may survive (same adapter, old gateway); clear them so the adds below can't collide.
+        for (const argv of this.#pinUndo.reverse())
+            await priv.run(argv, true);
+        this.#pinUndo = [];
+        await this.#pin(up);
+        if (this.#directDns)
+            await this.#pinResolvers(up);
+        this.#orig = up;
+        await priv.run(ps(DNS_FLUSH), true); // drop failures cached while offline
+    }
+    label({ up }) {
+        return `${up.alias}${up.gw ? ` (${up.gw})` : ""}`;
+    }
+    /** Runs the DoH forwarder on 127.0.0.1:53 and sends every lookup there with an NRPT rule. */
+    async #tunnelDns() {
+        const { priv, proxyHost, proxyPort } = this.#o;
+        this.#dns = await startDnsForwarder({ socksHost: proxyHost, socksPort: proxyPort, dohHost: DOH_HOST, host: "127.0.0.1", port: 53, connections: 8 });
+        try {
+            await priv.run(ps(NRPT_ADD));
+            this.#undo.push(planStaleCleanup()[0]);
+            // Prove the system resolver now answers through the tunnel; else fall back.
+            await Promise.race([
+                lookup(DOH_HOST, { family: 4 }),
+                new Promise((_, rej) => setTimeout(() => rej(new Error("DNS check timed out")), 8000)),
+            ]);
+        }
+        catch (err) {
+            await priv.run(planStaleCleanup()[0], true);
+            await this.#dns.close();
+            this.#dns = null;
+            throw err;
+        }
+    }
+    /** Restores DNS, firewall and routing, stops tun2socks. Best-effort. */
+    async stop() {
+        const { priv } = this.#o;
+        for (const argv of [...this.#undo.reverse(), ...this.#pinUndo.reverse()])
+            await priv.run(argv, true);
+        this.#undo = [];
+        this.#pinUndo = [];
+        await this.#dns?.close();
+        this.#dns = null;
+        // Stopping tun2socks removes the adapter (and any route still on it).
+        await stopProcess(this.#t2s, async () => { });
+        this.#t2s = null;
+        priv.close?.(); // uacPriv's helper exits: the next session asks again
+    }
+}

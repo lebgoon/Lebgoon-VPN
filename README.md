@@ -1,11 +1,135 @@
-<div align="center">
+# 🎀 LEBGOON VPN (Natsuki Edition)
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+**LEBGOON VPN** is an anime-inspired desktop, web, and terminal VPN & proxy client featuring **Natsuki** (Doki Doki Literature Club), a pink glassmorphism UI, reactive tsundere dialogue, and complete **Firefox IP Protection** networking.
 
-  <h1>Built with AI Studio</h2>
+It is a direct fork of [**BARMAN1362/BARMAN-VPN**](https://github.com/BARMAN1362/BARMAN-VPN), built upon the upstream [**DierCohen/foxhole-vpn**](https://github.com/DierCohen/foxhole-vpn) protocol engine.
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+---
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+## Install from GitHub Releases
 
-</div>
+Download standalone packages (no Node.js required on target machines) from the [**GitHub Releases**](https://github.com/LEBGOON-VPN/LEBGOON-VPN/releases/latest) page, or use the one-line installers:
+
+### Windows 10 / 11 (PowerShell)
+```powershell
+irm https://raw.githubusercontent.com/LEBGOON-VPN/LEBGOON-VPN/main/install.ps1 | iex
+```
+Or download directly from Releases:
+- `LEBGOON-VPN-Setup.exe` (Windows x64 Inno Setup installer)
+- `LEBGOON-VPN-Windows-ARM64-Setup.exe` (Windows ARM64 installer)
+- `LEBGOON-VPN-Windows-x64-Portable.zip` (Portable zero-install archive)
+
+### macOS (Apple Silicon & Intel)
+Download and drag **LEBGOON VPN.app** to Applications:
+- `LEBGOON-VPN-macOS-AppleSilicon.dmg` (M1 / M2 / M3 / M4)
+- `LEBGOON-VPN-macOS-Intel.dmg` (x86_64)
+
+### Linux (Debian/Ubuntu & Universal Tarball)
+- `LEBGOON-VPN-Linux-x64.deb` / `LEBGOON-VPN-Linux-arm64.deb`:
+  ```sh
+  sudo apt install ./LEBGOON-VPN-Linux-x64.deb
+  ```
+- `LEBGOON-VPN-Linux-x64.tar.gz` / `LEBGOON-VPN-Linux-arm64.tar.gz`:
+  ```sh
+  tar -xzf LEBGOON-VPN-Linux-x64.tar.gz
+  ./lebgoon-vpn-linux-x64/install-local.sh
+  ```
+
+### Global CLI Install via Script (macOS / Linux / Windows CMD)
+```sh
+curl -fsSL https://raw.githubusercontent.com/LEBGOON-VPN/LEBGOON-VPN/main/install.sh | sh
+```
+```cmd
+curl -fsSL https://raw.githubusercontent.com/LEBGOON-VPN/LEBGOON-VPN/main/install.cmd -o install.cmd && install.cmd
+```
+
+---
+
+## Connect to GitHub & Publish Working Releases
+
+Follow these steps to push this repository to your GitHub account and trigger working CI & multi-platform Release builds automatically:
+
+### 1. Initialize Git & Connect Your GitHub Repository
+```sh
+git init
+git branch -M main
+git remote add origin https://github.com/<YOUR_USERNAME>/<YOUR_REPO>.git
+```
+*(Or create and connect a new repository in one step with GitHub CLI:)*
+```sh
+gh repo create <YOUR_USERNAME>/<YOUR_REPO> --public --source=. --remote=origin
+```
+
+### 2. Point All Installers, Updater & Links to Your GitHub Repo
+If your repository is **not** `LEBGOON-VPN/LEBGOON-VPN`, run the setup script so `install.sh`, `install.ps1`, `install.cmd`, `installer.iss`, in-app auto-updater, and links all point to your repo automatically:
+```sh
+npm run setup:github
+```
+*(Or specify manually: `npm run setup:github -- <YOUR_USERNAME>/<YOUR_REPO>`)*
+
+### 3. Commit & Push to `main`
+```sh
+git add .
+git commit -m "Initial LEBGOON VPN release setup"
+git push -u origin main
+```
+Pushing to `main` automatically runs [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) to verify TypeScript (`npm run lint`), Vite build (`npm run build`), CLI commands, and Linux SEA packaging.
+
+### 4. Trigger a Multi-Platform GitHub Release
+Tagging a version matching `v*` builds Windows (`.exe` + Portable `.zip`), macOS (`.dmg`), Linux (`.deb` + `.tar.gz`), and `SHA256SUMS.txt` across GitHub's Windows, macOS, and Ubuntu runners and publishes them to **GitHub Releases**:
+```sh
+git tag v2.2.0
+git push origin v2.2.0
+```
+You can also trigger a release manually from GitHub: **Actions → Build & Publish Cross-Platform Releases → Run workflow**.
+
+---
+
+## Local Development & Building Releases Locally
+
+Requires **Node.js 22+** (used natively for server execution and Node Single Executable Application packaging):
+
+```sh
+npm install
+npm run lint           # Type-check TypeScript codebase
+npm run dev            # Start Express + Vite Natsuki dashboard on http://localhost:3000
+npm run build          # Build production frontend bundle into dist/
+npm start              # Run production server (node server.ts)
+npm run build:release  # Build Natsuki UI + Node 22 SEA binary + installer for current OS into dist-exe/
+```
+
+To build specific targets locally:
+```sh
+node scripts/build-win-exe.mjs --target=linux-x64 --installer
+node scripts/build-win-exe.mjs --target=win-x64 --installer
+node scripts/build-win-exe.mjs --target=darwin-arm64 --installer
+```
+
+---
+
+## Commands & Architecture
+
+```sh
+lebgoon              # Interactive Natsuki terminal TUI
+lebgoon gui          # Pink glassmorphism desktop window (serves full Natsuki UI offline)
+lebgoon login        # Sign in with Firefox profile, isolated window, or device pairing
+lebgoon proxy        # Local SOCKS5 + HTTP proxy on 127.0.0.1:1080
+lebgoon global       # System-wide lebgoon0 TUN tunnel via tun2socks + kill-switch
+lebgoon bridge new   # Generate a Cloudflare Worker censorship-bypass bridge
+lebgoon doctor       # Verify FxA token, Guardian enrollment, quota, and Fastly reachability
+```
+
+### Key Features
+- **Firefox IP Protection Networking**: Detects local Firefox `signedInUser.json` sessions, supports isolated FxA login window, QR device pairing, or pasted 64-hex `sessionToken` / VPN JWT (`AUTH.md`).
+- **Cryptographic Token Flow**: HKDF-SHA256 derivation & HAWK signing against `api.accounts.firefox.com` to mint Guardian Fastly MASQUE proxy passes (`vpn.mozilla.org`).
+- **Censorship Resilience**: Supports sealed AES-256-GCM `hub.json` pools, Ed25519 signed `hot.json` rules, **Cloudflare Worker Bridge**, **Google Apps Script Relay**, regional split tunneling, and malware/ad DNS blocking.
+- **Self-Contained Release Binaries**: `scripts/build-win-exe.mjs` compiles the Vite React Natsuki frontend (`dist/`) and bundles both the CLI/VPN engine and web UI assets inside the Node 22 SEA executable with `SHA256SUMS.txt` checksums.
+
+---
+
+## Attribution & License
+
+Licensed under the **MIT License** — see [`LICENSE`](./LICENSE).
+
+- Upstream engine & protocol: [DierCohen/foxhole-vpn](https://github.com/DierCohen/foxhole-vpn)
+- Fork foundation & Node SEA packager: [BARMAN1362/BARMAN-VPN](https://github.com/BARMAN1362/BARMAN-VPN)

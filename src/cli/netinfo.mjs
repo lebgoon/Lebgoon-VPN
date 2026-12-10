@@ -1,0 +1,213 @@
+// What the TUI shows about the user's network: Wi-Fi (and its name) or wired, and
+// the public IP (the VPN exit's when connected). Read-only, no root.
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import http from "node:http";
+import { readFileSync } from "node:fs";
+import { networkInterfaces } from "node:os";
+const exec = promisify(execFile);
+/** Wireless interfaces in `iw dev`. Pure. */
+export function parseIwDev(out) {
+    return [...out.matchAll(/^\s*Interface\s+(\S+)/gm)].map((m) => m[1]);
+}
+/** SSID from `iw dev <if> link`, `netsh wlan show interfaces`, or macOS's `ipconfig getsummary` / `networksetup -getairportnetwork`. Pure. */
+export function parseSsid(out) {
+    const m = out.match(/^\s*(?:SSID\s*:|Current Wi-Fi Network:)\s*(.+?)\s*$/m);
+    if (!m || m[1] === "<redacted>")
+        return null; // newer macOS hides it without location access
+    return m[1];
+}
+/** The in-use network's name in `nmcli -t -f IN-USE,SSID device wifi list` (terse mode escapes ":" and "\"). Pure. */
+export function parseNmcliWifi(out) {
+    const m = out.match(/^\*:(.+)$/m);
+    return m ? m[1].replace(/\\([:\\])/g, "$1") : null;
+}
+/** iw prints a name's non-ASCII bytes (and backslashes, edge spaces) as \xNN: back to UTF-8 text, e.g. a Persian name. Pure. */
+export const unescapeIw = (s) => Buffer.from(s.replace(/\\x([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16))), "latin1").toString("utf8");
+// a command's output, failed or not (netsh exits 1 where it won't tell the Wi-Fi's name)
+const run = (cmd, args, env) => exec(cmd, args, { timeout: 3000, windowsHide: true, ...(env && { env: { ...process.env, ...env } }) }).then((r) => r.stdout, (e) => e.stdout ?? "");
+/**
+ * What stands for the Wi-Fi's name where the system shows it only to apps allowed Location (macOS 14.4+, Windows 11
+ * 24H2+, Android: the name can tell where you are). On Windows and Android the window offers to ask, in so many words first.
+ */
+export const WIFI_HIDDEN = "name hidden";
+/** Windows hides the name from apps without Location, and netsh says so, with its Settings page's address. Pure. */
+export const windowsHidesWifi = (out) => !parseSsid(out) && out.includes("ms-settings:privacy-location");
+// JXA, argv[0] the Wi-Fi device: the scan record macOS 15 caches in its SystemConfiguration store, unredacted (empty
+// in macOS 27)
+const SCAN_RECORD_SSID = `function run(argv) {
+  ObjC.import("SystemConfiguration");
+  try {
+    const st = ObjC.castRefToObject($.SCDynamicStoreCopyValue(null, $("State:/Network/Interface/" + argv[0] + "/AirPort")));
+    return $.NSKeyedUnarchiver.unarchiveObjectWithData(st.objectForKey("CachedScanRecord")).objectForKey("SSID_STR").js;
+  } catch {
+    return "";
+  }
+}`;
+let verboseAt = 0;
+/**
+ * macOS: has the network helper (root, no password, once it's installed) turn on ipconfig's verbose mode, where it no
+ * longer redacts the name. It's tried at most once a minute, as the name's looked at every five seconds. Whether it ran.
+ */
+async function macVerbose() {
+    if (Date.now() - verboseAt < 60_000)
+        return false;
+    verboseAt = Date.now();
+    const { helperInstalled, helperPriv } = await import("./helper.mjs"); // not at the top: helper.ts leads back to this file
+    return helperInstalled() && helperPriv().run(["ipconfig", "setverbose", "1"]).then(() => true, () => false);
+}
+/** The connected Wi-Fi's name, or null (wired, offline, or unknown). */
+export async function wifiName() {
+    if (process.platform === "win32") {
+        const out = await run("netsh", ["wlan", "show", "interfaces"]);
+        return parseSsid(out) ?? (windowsHidesWifi(out) ? WIFI_HIDDEN : null);
+    }
+    if (process.platform === "darwin") {
+        const ports = await run("networksetup", ["-listallhardwareports"]);
+        const dev = ports.match(/Hardware Port: Wi-Fi\s*\nDevice:\s*(\S+)/)?.[1] ?? "en0";
+        const read = () => run("ipconfig", ["getsummary", dev]);
+        const summary = await read();
+        const ssid = parseSsid(summary) ?? parseSsid(await run("networksetup", ["-getairportnetwork", dev]));
+        if (ssid || !/^\s*SSID\s*:\s*<redacted>/m.test(summary))
+            return ssid;
+        // redacted: ipconfig's verbose mode shows it; else (no network helper yet) macOS 15's scan record
+        return ((await macVerbose()) && parseSsid(await read())) || (await run("osascript", ["-l", "JavaScript", "-e", SCAN_RECORD_SSID, dev])).trim() || WIFI_HIDDEN;
+    }
+    // NetworkManager first (Ubuntu, Fedora, Mint…): always there, and it gives the name in UTF-8,
+    // where iw isn't always installed. Cached results only: no Wi-Fi scan on each check.
+    const nm = await run("nmcli", ["-t", "-f", "IN-USE,SSID", "device", "wifi", "list", "--rescan", "no"], { LC_ALL: "C.UTF-8" });
+    const name = parseNmcliWifi(nm);
+    if (name)
+        return name;
+    for (const dev of parseIwDev(await run("iw", ["dev"]))) {
+        const ssid = parseSsid(await run("iw", ["dev", dev, "link"]));
+        if (ssid)
+            return unescapeIw(ssid);
+    }
+    return null;
+}
+/**
+ * What lets other devices reach `port` through the firewall, given which one is on: firewalld
+ * (on by default on Fedora; most spins and Server use zones that close the proxy's port) or
+ * ufw (off by default on Ubuntu, `ufwConf` is /etc/ufw/ufw.conf). Pure.
+ */
+export function firewallCommands(firewalld, ufwConf, port) {
+    if (firewalld)
+        return [`sudo firewall-cmd --permanent --add-port=${port}/tcp`, "sudo firewall-cmd --reload"];
+    if (ufwConf && /^\s*ENABLED\s*=\s*yes/m.test(ufwConf))
+        return [`sudo ufw allow ${port}/tcp`];
+    return null;
+}
+/** firewallCommands for this computer (Linux only; reading needs no root). */
+export async function firewallHint(port) {
+    if (process.platform !== "linux")
+        return null;
+    const firewalld = (await run("systemctl", ["is-active", "firewalld"])).trim() === "active";
+    let ufw = null;
+    try {
+        ufw = readFileSync("/etc/ufw/ufw.conf", "utf8");
+    }
+    catch {
+        /* no ufw */
+    }
+    return firewallCommands(firewalld, ufw, port);
+}
+/**
+ * This computer's interface on the local network, skipping VPN, container and loopback interfaces, and a phone's mobile
+ * data (Qualcomm's rmnet, MediaTek's ccmni, …): on a phone sharing its hotspot, the hotspot's is the one others reach.
+ */
+function lanInterface(ifaces = networkInterfaces()) {
+    for (const [name, addrs] of Object.entries(ifaces)) {
+        if (/^(lo|docker|br-|veth|virbr|tun|tap|wg|utun|ppp|tailscale|zt|foxhole|vEthernet|Loopback|(r_)?rmnet|ccmni|seth_|pdp|wwan|v4-|clat)/i.test(name))
+            continue;
+        const a = addrs?.find((x) => x.family === "IPv4" && !x.internal && !x.address.startsWith("169.254."));
+        if (a)
+            return { name, address: a.address };
+    }
+    return null;
+}
+/** The IPv4 address of the interface named `dev` (as the routing table names it), or null. */
+export function ipv4Of(dev, ifaces = networkInterfaces()) {
+    return ifaces[dev]?.find((a) => a.family === "IPv4" && !a.internal)?.address ?? null;
+}
+/** This computer's address on the local network (for other devices to reach the proxy). */
+export function lanIp(ifaces = networkInterfaces()) {
+    return lanInterface(ifaces)?.address ?? null;
+}
+/** What this computer is online through, for the TUI. */
+export async function network() {
+    return describeNetwork(await wifiName(), lanInterface()?.name);
+}
+/** "Wi-Fi · <name>", "Wi-Fi", "Ethernet (wired)", or null when offline, from the Wi-Fi name and the LAN interface's. Pure. */
+export function describeNetwork(wifi, iface) {
+    if (wifi)
+        return `Wi-Fi · ${wifi}`;
+    if (!iface)
+        return null;
+    // Not every Wi-Fi name is readable (Windows wants location access, Linux `iw`): go by the interface.
+    return /^wl|wi-?fi|wireless/i.test(iface) ? "Wi-Fi" : "Ethernet (wired)";
+}
+export const IP_HOST = "api.ipify.org";
+// Relay mode asks Cloudflare instead: Google's fetches pass the user's own IP on in X-Forwarded-For, which ipify
+// reports; Cloudflare's trace reports the address that connected (Google's), which is what most sites go by.
+export const TRACE_HOST = "www.cloudflare.com";
+const isIp = (s) => /^[0-9a-f.:]+$/i.test(s) && s.length <= 45;
+/** The IP in an answer from ipify (just the IP), or from Cloudflare's trace (`trace`: an ip= line). Pure. */
+export const ipIn = (text, trace) => {
+    const ip = (trace ? (text.match(/^ip=(.+)$/m)?.[1] ?? "") : text).trim();
+    return isIp(ip) ? ip : null;
+};
+/** Where an address is, as Cloudflare's trace places it (its loc= line): ISO 3166's two letters; null where it doesn't know ("XX"), it's Tor's ("T1") or that's no trace. Pure. */
+export const locIn = (text) => {
+    const loc = text.match(/^loc=([A-Z]{2})\s*$/m)?.[1];
+    return loc && loc !== "XX" && loc !== "T1" ? loc : null;
+};
+/**
+ * The public IP the internet sees. With `proxy`, asks through foxhole's own HTTP
+ * proxy, so it's the VPN exit's; without, it's whatever the system routes (global
+ * mode tunnels that too). Tries `tries` times, 1.5s apart: the first check often
+ * races a tunnel that's still coming up. Null if unreachable. `plain`: relay mode (over plain HTTP, from TRACE_HOST).
+ */
+export const publicIp = (proxy, tries = 3, plain = false) => asked(proxy, tries, plain, (text) => ipIn(text, plain));
+/**
+ * The public IP and where it is, as publicIp asks for it, from Cloudflare's trace (over plain HTTP: its loc= line): for
+ * "Fox Knocks Hub", which has no country of its own (serverlist.ts HUB_CODE), where its connection comes out.
+ */
+export const publicExit = (proxy, tries = 3) => asked(proxy, tries, true, (text) => {
+    const ip = ipIn(text, true);
+    return ip ? { ip, country: locIn(text) } : null;
+});
+/** What `read` makes of the answer of ipify (Cloudflare's trace, `plain`), asked `tries` times, 1.5s apart, till it makes something; null if it never does. */
+async function asked(proxy, tries, plain, read) {
+    for (let i = 1;; i++) {
+        const text = await askOnce(proxy, plain);
+        const got = text === null ? null : read(text);
+        if (got || i >= tries)
+            return got;
+        await new Promise((r) => setTimeout(r, 1500));
+    }
+}
+/** ipify's answer (Cloudflare's trace, `plain`), through `proxy` where given; null if it doesn't come. */
+async function askOnce(proxy, plain = false) {
+    try {
+        const [host, path] = plain ? [TRACE_HOST, "/cdn-cgi/trace"] : [IP_HOST, "/"];
+        if (!proxy) {
+            // plain: relay mode in global mode, where HTTPS would end at relay mode's certificate, which Node doesn't trust
+            return await (await fetch(`${plain ? "http" : "https"}://${host}${path}`, { signal: AbortSignal.timeout(8000) })).text();
+        }
+        // Plain-HTTP GET in absolute form: the proxy forwards it through the tunnel.
+        return await new Promise((resolve, reject) => {
+            const req = http.get({ host: proxy.host, port: proxy.port, path: `http://${host}${path}`, headers: { Host: host }, timeout: 8000 }, (res) => {
+                let body = "";
+                res.setEncoding("utf8");
+                res.on("data", (d) => (body += d));
+                res.on("end", () => (res.statusCode === 200 ? resolve(body.trim()) : reject(new Error(`HTTP ${res.statusCode}`))));
+                res.on("error", reject);
+            });
+            req.on("timeout", () => req.destroy(new Error("timed out"))).on("error", reject);
+        });
+    }
+    catch {
+        return null;
+    }
+}
