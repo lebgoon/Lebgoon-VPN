@@ -194,8 +194,8 @@ export function grid(titles, rows, { caption = "", captionRight = "", minWidth =
         rule("╰", "┴", "╯"),
     ];
 }
-export const REPO_URL = "https://github.com/LEBGOON-VPN/LEBGOON-VPN";
-export const CHANNEL_URL = "https://github.com/LEBGOON-VPN/LEBGOON-VPN"; // LEBGOON VPN channel & releases
+export const REPO_URL = "https://github.com/lebgoon/lebgoon-vpn";
+export const CHANNEL_URL = "https://github.com/lebgoon/lebgoon-vpn"; // LEBGOON VPN channel & releases
 // OSC 8 makes the text a link in terminals that support it; clicks we receive ourselves are handled by linkAt()
 /** `text` as a link to `url` (an address with no control character in it: it's written into the terminal as it is). */
 export const linked = (url, text = url) => (/[\x00-\x1f\x7f]/.test(url) ? text : `\x1b]8;;${url}\x1b\\${text}\x1b]8;;\x1b\\`);

@@ -4,13 +4,13 @@
   "version": "2.2.0",
   "description": "LEBGOON VPN — Anime tsundere desktop, web, and terminal VPN client powered by Firefox IP Protection",
   "license": "MIT",
-  "homepage": "https://github.com/LEBGOON-VPN/LEBGOON-VPN#readme",
+  "homepage": "https://github.com/lebgoon/lebgoon-vpn#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/LEBGOON-VPN/LEBGOON-VPN.git"
+    "url": "git+https://github.com/lebgoon/lebgoon-vpn.git"
   },
   "bugs": {
-    "url": "https://github.com/LEBGOON-VPN/LEBGOON-VPN/issues"
+    "url": "https://github.com/lebgoon/lebgoon-vpn/issues"
   },
   "type": "module",
   "bin": {

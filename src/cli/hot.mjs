@@ -11,9 +11,9 @@ import { userHome } from "./profile.mjs";
 import { MISSING, fetchAnswer } from "./smart.mjs";
 /** The developer's key: what it signed is taken, nothing else (its other half stays on the developer's computer). */
 export const KEY = createPublicKey({ key: Buffer.from("MCowBQYDK2VwAyEAaI7LDlK8MSWd7EkfjgPqkgVVhFBvFFhmw7aGvppFVsQ=", "base64"), format: "der", type: "spki" });
-const REPO = "LEBGOON-VPN/LEBGOON-VPN";
+const REPO = "lebgoon/lebgoon-vpn";
 const UPSTREAM_REPO = "DierCohen/foxhole-vpn";
-/** Where a file of the repo is got from: GitHub's own, jsDelivr on Fastly and on Cloudflare, githack on Cloudflare (LEBGOON-VPN/LEBGOON-VPN + upstream hotfix mirrors). */
+/** Where a file of the repo is got from: GitHub's own, jsDelivr on Fastly and on Cloudflare, githack on Cloudflare (lebgoon/lebgoon-vpn + upstream hotfix mirrors). */
 export const mirrorsOf = (path) => [
     `https://raw.githubusercontent.com/${REPO}/main/${path}`,
     `https://cdn.jsdelivr.net/gh/${REPO}@main/${path}`,

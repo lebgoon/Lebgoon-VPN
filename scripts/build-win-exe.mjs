@@ -446,8 +446,8 @@ StartupWMClass=LEBGOON VPN
         `Architecture: ${debArch}`,
         `Installed-Size: ${installedKb}`,
         "Depends: libc6",
-        "Maintainer: LEBGOON <https://github.com/LEBGOON-VPN/LEBGOON-VPN>",
-        "Homepage: https://github.com/LEBGOON-VPN/LEBGOON-VPN",
+        "Maintainer: LEBGOON <https://github.com/lebgoon/lebgoon-vpn>",
+        "Homepage: https://github.com/lebgoon/lebgoon-vpn",
         "Description: LEBGOON VPN desktop widget and CLI client powered by Firefox IP Protection",
         "",
       ].join("\n");

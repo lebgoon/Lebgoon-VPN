@@ -8,7 +8,7 @@ import { execSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-const DEFAULT_SLUG = "LEBGOON-VPN/LEBGOON-VPN";
+const DEFAULT_SLUG = "lebgoon/lebgoon-vpn";
 const TARGET_FILES = [
   "package.json",
   "README.md",
@@ -17,6 +17,8 @@ const TARGET_FILES = [
   "install.cmd",
   "src/cli/ui.mjs",
   "src/cli/update.mjs",
+  "src/cli/hot.mjs",
+  "src/cli/share.mjs",
   "scripts/installer.iss",
   "scripts/build-win-exe.mjs",
   "src/components/InstallerView.tsx",

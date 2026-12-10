@@ -1,7 +1,7 @@
 @echo off
 setlocal
 set "TGZ=%TEMP%\lebgoon-vpn-%RANDOM%.tar.gz"
-set "URL=https://codeload.github.com/LEBGOON-VPN/LEBGOON-VPN/tar.gz/main"
+set "URL=https://codeload.github.com/lebgoon/lebgoon-vpn/tar.gz/main"
 
 echo.
 echo   LEBGOON VPN Installer (Natsuki Edition)
@@ -12,7 +12,7 @@ if errorlevel 1 (
   echo.
   echo Error: Node.js 18.18+ and npm are required.
   echo Install Node.js from https://nodejs.org or run the PowerShell installer:
-  echo   irm https://raw.githubusercontent.com/LEBGOON-VPN/LEBGOON-VPN/main/install.ps1 ^| iex
+  echo   irm https://raw.githubusercontent.com/lebgoon/lebgoon-vpn/main/install.ps1 ^| iex
   exit /b 1
 )
 where npm >nul 2>&1

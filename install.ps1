@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 
-$Repo = 'LEBGOON-VPN/LEBGOON-VPN'
+$Repo = 'lebgoon/lebgoon-vpn'
 $Arch = try { [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() } catch { 'X64' }
 $SetupFile = if ($Arch -eq 'Arm64') { 'LEBGOON-VPN-Windows-ARM64-Setup.exe' } else { 'LEBGOON-VPN-Setup.exe' }
 $SetupUrl = "https://github.com/$Repo/releases/latest/download/$SetupFile"

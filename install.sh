@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 set -eu
 
-REPO="LEBGOON-VPN/LEBGOON-VPN"
+REPO="lebgoon/lebgoon-vpn"
 URL="https://codeload.github.com/$REPO/tar.gz/main"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/lebgoon-vpn.XXXXXX")
 TGZ="$TMP/lebgoon-vpn.tar.gz"

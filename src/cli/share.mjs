@@ -175,7 +175,7 @@ ${t `<li>Open LEBGOON VPN and tap <b>Sign in from another device</b>: ${there} s
                 : wait
                     ? `<p class="wait"><i></i>${apk.progress != null ? t `${there} is getting LEBGOON VPN for this phone: ${apk.progress}%` : t `${there} is getting LEBGOON VPN for this phone…`}</p>
 <p class="fine">${t `This page shows its download as soon as it's there.`}</p>`
-                    : `<p>${t `LEBGOON VPN is on <a href="https://github.com/LEBGOON-VPN/LEBGOON-VPN">GitHub</a>.`}</p>`;
+                    : `<p>${t `LEBGOON VPN is on <a href="https://github.com/lebgoon/lebgoon-vpn">GitHub</a>.`}</p>`;
     // no iPhone app: what a computer's LEBGOON VPN can do for one
     const ios = o.computer ? `<p id="ios" hidden>${t `There's no LEBGOON VPN for iPhone. LEBGOON VPN on ${there} can still open blocked sites on it: there, <b>Settings → Smart DNS for a TV or console</b>.`}</p>` : "";
     return `<!doctype html><html lang="${o.lang === "fa" || o.lang === "ru" ? o.lang : "en"}"${o.lang === "fa" ? ' dir="rtl"' : ""}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">

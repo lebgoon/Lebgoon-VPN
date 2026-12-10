@@ -8,11 +8,11 @@ It is a direct fork of [**BARMAN1362/BARMAN-VPN**](https://github.com/BARMAN1362
 
 ## Install from GitHub Releases
 
-Download standalone packages (no Node.js required on target machines) from the [**GitHub Releases**](https://github.com/LEBGOON-VPN/LEBGOON-VPN/releases/latest) page, or use the one-line installers:
+Download standalone packages (no Node.js required on target machines) from the [**GitHub Releases**](https://github.com/lebgoon/lebgoon-vpn/releases/latest) page, or use the one-line installers:
 
 ### Windows 10 / 11 (PowerShell)
 ```powershell
-irm https://raw.githubusercontent.com/LEBGOON-VPN/LEBGOON-VPN/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/lebgoon/lebgoon-vpn/main/install.ps1 | iex
 ```
 Or download directly from Releases:
 - `LEBGOON-VPN-Setup.exe` (Windows x64 Inno Setup installer)
@@ -37,51 +37,46 @@ Download and drag **LEBGOON VPN.app** to Applications:
 
 ### Global CLI Install via Script (macOS / Linux / Windows CMD)
 ```sh
-curl -fsSL https://raw.githubusercontent.com/LEBGOON-VPN/LEBGOON-VPN/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/lebgoon/lebgoon-vpn/main/install.sh | sh
 ```
 ```cmd
-curl -fsSL https://raw.githubusercontent.com/LEBGOON-VPN/LEBGOON-VPN/main/install.cmd -o install.cmd && install.cmd
+curl -fsSL https://raw.githubusercontent.com/lebgoon/lebgoon-vpn/main/install.cmd -o install.cmd && install.cmd
 ```
 
 ---
 
-## Connect to GitHub & Publish Working Releases
+## Connect & Push to `lebgoon/lebgoon-vpn` (and Publish Releases)
 
-Follow these steps to push this repository to your GitHub account and trigger working CI & multi-platform Release builds automatically:
+All installers, auto-updaters, and GitHub release links in this repository are pre-configured for [**`https://github.com/lebgoon/lebgoon-vpn`**](https://github.com/lebgoon/lebgoon-vpn).
 
-### 1. Initialize Git & Connect Your GitHub Repository
+### 1. Connect This Project to `https://github.com/lebgoon/lebgoon-vpn`
 ```sh
 git init
 git branch -M main
-git remote add origin https://github.com/<YOUR_USERNAME>/<YOUR_REPO>.git
-```
-*(Or create and connect a new repository in one step with GitHub CLI:)*
-```sh
-gh repo create <YOUR_USERNAME>/<YOUR_REPO> --public --source=. --remote=origin
-```
-
-### 2. Point All Installers, Updater & Links to Your GitHub Repo
-If your repository is **not** `LEBGOON-VPN/LEBGOON-VPN`, run the setup script so `install.sh`, `install.ps1`, `install.cmd`, `installer.iss`, in-app auto-updater, and links all point to your repo automatically:
-```sh
-npm run setup:github
-```
-*(Or specify manually: `npm run setup:github -- <YOUR_USERNAME>/<YOUR_REPO>`)*
-
-### 3. Commit & Push to `main`
-```sh
+git remote add origin https://github.com/lebgoon/lebgoon-vpn.git
 git add .
-git commit -m "Initial LEBGOON VPN release setup"
+git commit -m "Initial LEBGOON VPN Natsuki Edition release"
 git push -u origin main
 ```
 Pushing to `main` automatically runs [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) to verify TypeScript (`npm run lint`), Vite build (`npm run build`), CLI commands, and Linux SEA packaging.
 
-### 4. Trigger a Multi-Platform GitHub Release
-Tagging a version matching `v*` builds Windows (`.exe` + Portable `.zip`), macOS (`.dmg`), Linux (`.deb` + `.tar.gz`), and `SHA256SUMS.txt` across GitHub's Windows, macOS, and Ubuntu runners and publishes them to **GitHub Releases**:
+### 2. Trigger a Multi-Platform GitHub Release
+Tagging a version matching `v*` builds Windows (`.exe` + Portable `.zip`), macOS (`.dmg`), Linux (`.deb` + `.tar.gz`), and `SHA256SUMS.txt` across GitHub's Windows, macOS, and Ubuntu runners and publishes them to [**GitHub Releases**](https://github.com/lebgoon/lebgoon-vpn/releases):
 ```sh
 git tag v2.2.0
 git push origin v2.2.0
 ```
 You can also trigger a release manually from GitHub: **Actions → Build & Publish Cross-Platform Releases → Run workflow**.
+
+### 3. Install from Source (`git clone`)
+```sh
+git clone https://github.com/lebgoon/lebgoon-vpn.git
+cd lebgoon-vpn
+npm install
+npm run dev      # Web dashboard at http://localhost:3000
+npm link         # Install `lebgoon` and `lebgoon-vpn` CLI commands globally
+```
+*(If you ever fork to a different repository, run `npm run setup:github -- <owner>/<repo>` to update every URL automatically.)*
 
 ---
 

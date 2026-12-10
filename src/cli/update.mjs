@@ -11,14 +11,14 @@ import { cyan, dim, green, under, yellow, REPO_URL } from "./ui.mjs";
 import { download, get, httpError, throughWays } from "./ways.mjs";
 import { getPkgVersion, isSea } from "./sea-assets.mjs";
 export const VERSION = getPkgVersion(() => new URL("../../package.json", import.meta.url));
-const LATEST = "https://raw.githubusercontent.com/LEBGOON-VPN/LEBGOON-VPN/main/package.json";
-const TARBALL = "https://codeload.github.com/LEBGOON-VPN/LEBGOON-VPN/tar.gz/main";
-const WIN_EXE_X64_URL = "https://github.com/LEBGOON-VPN/LEBGOON-VPN/releases/latest/download/LEBGOON-VPN-Setup.exe";
-const WIN_EXE_ARM64_URL = "https://github.com/LEBGOON-VPN/LEBGOON-VPN/releases/latest/download/LEBGOON-VPN-Windows-ARM64-Setup.exe";
-const MAC_DMG_ARM64_URL = "https://github.com/LEBGOON-VPN/LEBGOON-VPN/releases/latest/download/LEBGOON-VPN-macOS-AppleSilicon.dmg";
-const MAC_DMG_X64_URL = "https://github.com/LEBGOON-VPN/LEBGOON-VPN/releases/latest/download/LEBGOON-VPN-macOS-Intel.dmg";
-const LINUX_TGZ_X64_URL = "https://github.com/LEBGOON-VPN/LEBGOON-VPN/releases/latest/download/LEBGOON-VPN-Linux-x64.tar.gz";
-const LINUX_TGZ_ARM64_URL = "https://github.com/LEBGOON-VPN/LEBGOON-VPN/releases/latest/download/LEBGOON-VPN-Linux-arm64.tar.gz";
+const LATEST = "https://raw.githubusercontent.com/lebgoon/lebgoon-vpn/main/package.json";
+const TARBALL = "https://codeload.github.com/lebgoon/lebgoon-vpn/tar.gz/main";
+const WIN_EXE_X64_URL = "https://github.com/lebgoon/lebgoon-vpn/releases/latest/download/LEBGOON-VPN-Setup.exe";
+const WIN_EXE_ARM64_URL = "https://github.com/lebgoon/lebgoon-vpn/releases/latest/download/LEBGOON-VPN-Windows-ARM64-Setup.exe";
+const MAC_DMG_ARM64_URL = "https://github.com/lebgoon/lebgoon-vpn/releases/latest/download/LEBGOON-VPN-macOS-AppleSilicon.dmg";
+const MAC_DMG_X64_URL = "https://github.com/lebgoon/lebgoon-vpn/releases/latest/download/LEBGOON-VPN-macOS-Intel.dmg";
+const LINUX_TGZ_X64_URL = "https://github.com/lebgoon/lebgoon-vpn/releases/latest/download/LEBGOON-VPN-Linux-x64.tar.gz";
+const LINUX_TGZ_ARM64_URL = "https://github.com/lebgoon/lebgoon-vpn/releases/latest/download/LEBGOON-VPN-Linux-arm64.tar.gz";
 
 function seaReleaseAsset() {
     if (process.platform === "win32") {

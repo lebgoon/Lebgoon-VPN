@@ -69,12 +69,12 @@ export function InstallerView({ lang, onNotify }: InstallerViewProps) {
             {
               key: "ps1",
               label: "Windows PowerShell (x64 & ARM64)",
-              cmd: "irm https://raw.githubusercontent.com/LEBGOON-VPN/LEBGOON-VPN/main/install.ps1 | iex",
+              cmd: "irm https://raw.githubusercontent.com/lebgoon/lebgoon-vpn/main/install.ps1 | iex",
             },
             {
               key: "sh",
               label: "macOS / Linux Terminal",
-              cmd: "curl -fsSL https://raw.githubusercontent.com/LEBGOON-VPN/LEBGOON-VPN/main/install.sh | sh",
+              cmd: "curl -fsSL https://raw.githubusercontent.com/lebgoon/lebgoon-vpn/main/install.sh | sh",
             },
           ].map((item) => (
             <div
